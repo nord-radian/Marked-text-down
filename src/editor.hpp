@@ -46,6 +46,12 @@ public:
     void delete_forward();
     void delete_selection();
     void select_all();
+    void move_paragraph(bool forward, bool extend);
+    void move_word(bool forward, bool extend, bool erase);
+    void rearrange(int direction, bool duplicate);
+    void toggle_tasks(bool check);
+    void recognize_task();
+    void replace_match(const std::string& value);
 
     // Inline styles (StyleBold, StyleItalic, StyleCode, ...). With a selection the
     // flag is set or cleared on every selected character; without one it applies

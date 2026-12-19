@@ -440,7 +440,7 @@ void layout_document(const Document& doc, FontBook& fonts, float width, Layout& 
             }
             numbers[bi] = n;
             marker = std::to_string(n) + ".";
-        } else if (block.type == BlockType::ListItem) {
+        } else if (block.type == BlockType::ListItem && block.task == Task::None) {
             marker = "\u2022";
         }
         out.markers.push_back(marker);
@@ -455,6 +455,11 @@ void layout_document(const Document& doc, FontBook& fonts, float width, Layout& 
             if (metrics.indent < needed) metrics.indent = needed;
         }
 
+        const size_t first_line = out.lines.size();
+        if (block.task != Task::None) {
+            if (block.ordered) metrics.indent += 26.0f * z;
+            metrics.pad_after += 3.0f * z;
+        }
         y += metrics.pad_before;
 
         if (block.type == BlockType::Table) {
@@ -539,6 +544,13 @@ void layout_document(const Document& doc, FontBook& fonts, float width, Layout& 
                         : block.type == BlockType::Quote ? 8.0f * z : 0.0f;
         out.boxes.push_back(BlockBox{0, box_top - pad, width,
                                      box_bottom - box_top + pad * 2.0f});
+        if (block.task != Task::None && first_line < out.lines.size()) {
+            auto& box = out.boxes.back();
+            const auto& line = out.lines[first_line];
+            box.task_size = 17.0f * z;
+            box.task_x = line.x0 - 25.0f * z;
+            box.task_y = line.y + (line.height - box.task_size) / 2;
+        }
     }
 
     out.content_height = y;

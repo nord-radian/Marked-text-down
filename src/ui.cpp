@@ -25,9 +25,9 @@ Palette dark_palette() {
         .panel_bg = {38, 34, 30, 255},
         .panel_border = {64, 57, 49, 255},
         .text = {236, 228, 214, 255},
-        .text_dim = {150, 139, 124, 255},
+        .text_dim = {175, 162, 146, 255},
         .button_bg = {30, 27, 24, 255},
-        .button_hover = {56, 50, 43, 255},
+        .button_hover = {68, 59, 50, 255},
         .button_pressed = {70, 62, 54, 255},
         .button_active = {78, 46, 36, 255},
         .accent = {222, 112, 84, 255},
@@ -43,9 +43,9 @@ Palette light_palette() {
         .panel_bg = {240, 236, 226, 255},
         .panel_border = {222, 214, 198, 255},
         .text = {38, 34, 30, 255},
-        .text_dim = {128, 118, 104, 255},
+        .text_dim = {105, 95, 83, 255},
         .button_bg = {246, 243, 236, 255},
-        .button_hover = {236, 230, 216, 255},
+        .button_hover = {228, 219, 201, 255},
         .button_pressed = {226, 218, 202, 255},
         .button_active = {236, 214, 204, 255},
         .accent = {192, 67, 38, 255},
@@ -250,15 +250,17 @@ void draw_button(Context& ctx, Rect r, const char* label,
     SDL_Color bg = ctx.palette.button_bg;
     if (!enabled) {
         // Locked: no hover or press feedback, dimmed text.
-    } else if (toggled) {
-        bg = ctx.palette.button_active;
     } else if (pressed) {
         bg = ctx.palette.button_pressed;
+    } else if (toggled) {
+        bg = hover ? ctx.palette.button_hover : ctx.palette.button_active;
     } else if (hover) {
         bg = ctx.palette.button_hover;
     }
     fill_rounded_rect(ctx, r, 6.0f, bg);
 
+    if (enabled && toggled)
+        fill_rect(ctx, {r.x + 7, r.y + r.h - 2, r.w - 14, 2}, ctx.palette.accent);
     TTF_Font* font = custom_font ? custom_font : ctx.fonts->regular;
     SDL_Color fg = toggled ? ctx.palette.accent : ctx.palette.text;
     if (!enabled) fg = ctx.palette.text_dim;

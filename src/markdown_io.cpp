@@ -194,8 +194,7 @@ int on_enter_block(MD_BLOCKTYPE type, void* detail, void* ud) {
             const auto* li = static_cast<const MD_BLOCK_LI_DETAIL*>(detail);
             if (li && li->is_task) {
                 const bool checked = li->task_mark == 'x' || li->task_mark == 'X';
-                const char* box = checked ? "[x] " : "[ ] ";
-                im.append(box, std::strlen(box));
+                im.doc.blocks.back().task = checked ? Task::Done : Task::Open;
             }
             break;
         }
@@ -884,13 +883,17 @@ std::string export_markdown(const Document& doc, bool gfm) {
             // items and restart after a shallower one.
             // A change between bullets and numbers at the top level starts a new list.
             std::vector<int> counters(16, 0);
+            int max_depth = 0;
             std::string list;
             size_t j = i;
             for (; j < n && doc.blocks[j].type == BlockType::ListItem; ++j) {
                 const Block& item = doc.blocks[j];
                 if (j > i && item.depth == 0 && item.ordered != doc.blocks[i].ordered) break;
 
-                const int d = std::clamp(item.depth, 0, 15);
+                // A deleted or converted parent can leave orphaned children.
+                // Four spaces before a root item would turn it into code.
+                const int d = std::clamp(item.depth, 0, max_depth);
+                max_depth = std::min(15, d + 1);
                 for (int k = d + 1; k < 16; ++k) counters[k] = 0;
 
                 std::string marker;
@@ -902,19 +905,9 @@ std::string export_markdown(const Document& doc, bool gfm) {
                     marker = "- ";
                 }
 
-                // GFM task checkboxes are written as they are, not escaped.
-                std::string body;
-                const bool task = gfm && !item.inlines.empty() && item.inlines[0].style == 0
-                    && (item.inlines[0].text.rfind("[x] ", 0) == 0
-                        || item.inlines[0].text.rfind("[ ] ", 0) == 0);
-                if (task) {
-                    Block rest = item;
-                    body = rest.inlines[0].text.substr(0, 4);
-                    rest.inlines[0].text.erase(0, 4);
-                    body += paragraph_text(rest, gfm);
-                } else {
-                    body = paragraph_text(item, gfm);
-                }
+                // Preserve task syntax even during a temporary dialect switch.
+                if (item.task != Task::None) marker += item.task == Task::Done ? "[x] " : "[ ] ";
+                const std::string body = paragraph_text(item, gfm);
 
                 if (j > i) list += "\n";
                 list += std::string(static_cast<size_t>(d) * 4, ' ') + marker + body;

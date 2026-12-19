@@ -35,7 +35,6 @@ void mark_cursor(ui::Context& ctx, const std::vector<int>& path,
                  const std::vector<int>* hl, ui::Rect r) {
     if (!same_path(path, hl)) return;
     ui::stroke_rect(ctx, {r.x - 2.0f, r.y - 2.0f, r.w + 4.0f, r.h + 4.0f}, ctx.palette.accent);
-    ui::fill_rect(ctx, {r.x + r.w + 1.0f, r.y + 1.0f, 1.5f, r.h - 2.0f}, ctx.palette.accent);
 }
 
 Size go(ui::Context* ctx, FontBook& fonts, const MathNode& n, float x, float y,
@@ -50,7 +49,7 @@ Size go(ui::Context* ctx, FontBook& fonts, const MathNode& n, float x, float y,
             const float h = font_h(f);
             const float w = n.text.empty() ? size * 0.55f : ui::text_width(f, n.text);
             const ui::Rect rect{x, y, w, h};
-            if (slots) slots->push_back(Slot{path, rect});
+            if (slots) slots->push_back(Slot{path, rect, size});
             if (draw) {
                 if (n.text.empty()) {
                     dotted_box(*ctx, {x, y + h * 0.15f, w, h * 0.7f}, ctx->palette.text_dim);
@@ -68,7 +67,7 @@ Size go(ui::Context* ctx, FontBook& fonts, const MathNode& n, float x, float y,
                 const float w = size * 0.55f;
                 const float h = font_h(face(fonts, size)) * 0.85f;
                 const ui::Rect rect{x, y + h * 0.1f, w, h};
-                if (slots) slots->push_back(Slot{path, rect});
+                if (slots) slots->push_back(Slot{path, rect, size});
                 if (draw) {
                     dotted_box(*ctx, rect, ctx->palette.text_dim);
                     mark_cursor(*ctx, path, hl, rect);

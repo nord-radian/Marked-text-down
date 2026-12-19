@@ -14,8 +14,8 @@ struct Match {
     Pos end;
 };
 
-// Case-insensitive search for ASCII and Cyrillic. A match never spans two
-// inline runs, so text with different styles is found only inside one run.
+// Case-insensitive search for ASCII and Cyrillic. Matches can cross
+// formatting boundaries within a paragraph or a single table cell.
 std::vector<Match> find_all(const Document& doc, const std::string& query);
 
 // Number of words in the document text (tables included, markup excluded).

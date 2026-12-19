@@ -23,6 +23,7 @@ struct Size {
 struct Slot {
     std::vector<int> path;
     ui::Rect rect;
+    float size = 0;
 };
 
 // Measure (ctx == nullptr) or draw the node with its top-left corner at (x, y).

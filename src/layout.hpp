@@ -33,6 +33,7 @@ struct Line {
 
 struct BlockBox {
     float x = 0, y = 0, w = 0, h = 0; // background/border geometry
+    float task_x = 0, task_y = 0, task_size = 0;
 };
 
 // Grid of one table: column edges (x, relative to the content column) and row

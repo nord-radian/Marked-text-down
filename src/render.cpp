@@ -77,7 +77,7 @@ std::string margin_marker(const Block& block) {
         case BlockType::CodeBlock: return block.lang.empty() ? "```" : "```" + block.lang;
         case BlockType::Table: return "| - |";
         case BlockType::Quote: return ">";
-        case BlockType::ListItem: return block.ordered ? "1." : "-";
+        case BlockType::ListItem: return ""; // already numbered or marked in the column
         case BlockType::Rule: return "---";
         default: return "";
     }
@@ -278,7 +278,29 @@ void render_document(ui::Context& ctx, const Document& doc, const Layout& layout
 
         const Block& block = doc.blocks[line.block];
         if (line.cell >= 0 && static_cast<size_t>(line.cell) >= block.cells.size()) continue;
-        if (line.block != marked_block) {
+        if (line.block != marked_block && line.block < static_cast<int>(layout.boxes.size())
+            && line.y == layout.boxes[line.block].y && block.type == BlockType::ListItem) {
+            const auto& box = layout.boxes[line.block];
+            if (box.task_size > 0) {
+                const float s = box.task_size;
+                const ui::Rect r{origin_x + box.task_x, origin_y + box.task_y, s, s};
+                const bool hover = ui::contains(r, ctx.input.mouse_x, ctx.input.mouse_y);
+                const bool done = block.task == Task::Done;
+                const auto& p = ctx.palette;
+                ui::fill_rounded_rect(ctx, r, s * .23f, done || hover ? p.accent : p.text_dim);
+                const float t = std::max(1.0f, s * .10f);
+                if (!done) {
+                    ui::fill_rounded_rect(ctx, {r.x+t, r.y+t, s-2*t, s-2*t}, s*.14f,
+                                          hover ? p.button_active : p.window_bg);
+                } else {
+                    // Two diagonal strokes in normalized checkbox coordinates.
+                    for (int i = 0; i <= s * .56f; ++i) {
+                        float x = i / s;
+                        float y = .64f - std::abs(x - .19f);
+                        ui::fill_rect(ctx, {r.x+s*(.17f+x), r.y+s*y, t, t*1.35f}, p.window_bg);
+                    }
+                }
+            }
             marked_block = line.block;
             if (static_cast<size_t>(line.block) < layout.markers.size()) {
                 const std::string& marker = layout.markers[line.block];
@@ -292,7 +314,7 @@ void render_document(ui::Context& ctx, const Document& doc, const Layout& layout
                         const float mw = span_prefix_width(mf, marker, 0, mlen);
                         const float base = ly + line.baseline - static_cast<float>(TTF_GetFontAscent(mf));
                         draw_span_text(ctx, mf, marker, 0, mlen,
-                                       origin_x + line.x0 - 10.0f - mw, base, ctx.palette.text_dim);
+                                       origin_x + line.x0 - (box.task_size > 0 ? 34.f : 10.f) * fonts.zoom() - mw, base, ctx.palette.text_dim);
                     }
                 }
             }

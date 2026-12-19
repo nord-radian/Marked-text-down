@@ -3,6 +3,7 @@
 #include <SDL3_ttf/SDL_ttf.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -76,6 +77,7 @@ static const PTemplate kChartTemplates[] = {
 #include <windows.h>
 #endif
 
+#include "visual_draft.hpp"
 #include "chart_draw.hpp"
 #include "chart_model.hpp"
 #include "diag_draw.hpp"
@@ -300,7 +302,7 @@ std::string fit_text(TTF_Font* font, std::string text, float max_w) {
     return text.empty() ? std::string() : text + "...";
 }
 
-struct App {
+struct App : md::VisualDraft {
     static constexpr float kTitleH = 44.0f;
     int ctx_menu_block = -1;
     std::string ctx_menu_lang;
@@ -309,25 +311,14 @@ struct App {
     bool formula_editor_open = false;
     bool formula_just_opened = false;              // swallow the click that opened it
     int formula_block = -1;                        // block being edited, -1 = new
-    md::MathNode formula_edit = md::math_seq({});  // the formula tree
-    std::vector<int> formula_path;                 // path to the current Text slot
-    int formula_off = 0;                           // byte caret offset inside that Text
     std::vector<md::mathdraw::Slot> formula_slots; // hit-test rects from the last draw
     bool diag_editor_open = false;
     bool diag_just_opened = false;              // swallow the click that opened it
     int diag_block = -1;                        // block being edited, -1 = new
-    md::DiagModel diag_edit;                    // the diagram being edited
-    int diag_sel = -1;                          // selected node (or edge) index
-    bool diag_sel_edge = false;                 // the index counts edges when set
-    int diag_off = 0;                           // byte caret offset inside its label
     std::vector<md::diagdraw::Slot> diag_slots; // hit-test rects from the last draw
     bool chart_editor_open = false;
     bool chart_just_opened = false;             // swallow the click that opened it
     int chart_block = -1;                       // block being edited, -1 = new
-    md::ChartModel chart_edit;
-    int chart_sel = -1;                         // selected data row
-    bool chart_sel_value = false;               // true when the number cell is selected
-    int chart_off = 0;
     std::vector<md::chartdraw::Slot> chart_slots;
     bool pandoc_help_open = false;
     bool welcome_open = false;
@@ -345,7 +336,10 @@ struct App {
     md::Layout layout;
     md::History history;
     float toolbar_h = 52.0f;
-    ui::Rect file_rect{};
+    ui::Rect file_rect{}, outline_button{}, outline_rect{};
+    int outline_offset = 0;
+    bool reveal_caret = false;
+    bool find_selected = false;
     bool file_export_mode = false; // the File menu shows the export formats instead
     ui::Rect dialect_rect{};
     ui::Rect theme_rect{};
@@ -543,6 +537,10 @@ struct App {
     }
 
     void ensure_caret_visible() {
+        if (doc_dirty) {
+            reveal_caret = true;
+            return;
+        }
         if (layout.lines.empty() || doc_viewport.h <= 0.0f) return;
         float cx = 0.0f;
         const int li = md::locate_caret(doc, layout, fontbook, editor.caret(), &cx);
@@ -937,7 +935,7 @@ struct App {
         const float h = static_cast<float>(app.height);
 
         if (y < kTitleH) {
-            const ui::Rect controls[] = {app.file_rect, app.dialect_rect, app.theme_rect,
+            const ui::Rect controls[] = {app.file_rect, app.outline_button, app.dialect_rect, app.theme_rect,
                                          app.lang_rect, app.help_rect,
                                          app.caption_rects[0], app.caption_rects[1],
                                          app.caption_rects[2]};
@@ -999,13 +997,17 @@ struct App {
             }
             return pad + offset;
         };
+        auto next_row = [&]() {
+            if (measuring) row_ends.push_back(x - 2.0f);
+            ++row;
+            row_start = row_origin(row);
+            x = row_start;
+            y = top + row * row_step;
+        };
+        bool group_inserts = false;
         auto place = [&](float w) {
             if (x > row_start && x + w > right) {
-                if (measuring) row_ends.push_back(x - 2.0f);
-                ++row;
-                row_start = row_origin(row);
-                x = row_start;
-                y = top + row * row_step;
+                next_row();
             }
             const Rect r{x, y, w, btn_h};
             x += w + 2.0f;
@@ -1096,12 +1098,16 @@ struct App {
             sep();
 
             {
-                const std::vector<std::string> items = {tr("• Маркированный", "• Bulleted"),
+                std::vector<std::string> items = {tr("• Маркированный", "• Bulleted"),
                                                         tr("1. Нумерованный", "1. Numbered")};
+                if (gfm()) items.push_back(tr("Задачи   Ctrl+Shift+X", "Tasks   Ctrl+Shift+X"));
                 const char* lbl = tr("Список ↓", "List ↓");
                 const Rect r = place_label(lbl);
                 const int ch = !measuring ? ui::menu(ui, "list_menu", r, lbl, items, 220.0f) : -1;
-                if (ch == 0 || ch == 1) {
+                if (ch == 2) {
+                    editor.toggle_tasks(false);
+                    if (history.commit(doc, editor.caret(), editor.anchor(), md::EditKind::Other)) mark_edited();
+                } else if (ch == 0 || ch == 1) {
                     const bool ordered = ch == 1;
                     if (cb.type == md::BlockType::ListItem && cb.ordered == ordered) {
                         editor.set_block(md::BlockType::Paragraph, 0, false);
@@ -1118,6 +1124,7 @@ struct App {
                          md::BlockType::CodeBlock, 0, false);
             sep();
 
+            if (group_inserts && row == 0) next_row();
             if (editor.in_table() && tables_ok) {
                 const std::vector<std::string> items = {
                     tr("+ строка", "+ row"), tr("- строка", "- row"),
@@ -1174,6 +1181,12 @@ struct App {
         };
 
         body();
+        // Keep insertion tools together when the last menu would sit alone.
+        if (row == 1 && x < right * .35f) {
+            group_inserts = true;
+            row_ends.clear();
+            body();
+        }
         row_ends.push_back(x - 2.0f);
         measuring = false;
         const int rows = row + 1;
@@ -1293,7 +1306,14 @@ struct App {
             // rebuild layout next frame
         }
 
-        const float left_end = file_rect.x + file_rect.w + 12.0f;
+        outline_button = {file_rect.x + file_rect.w + 5, y, 34, h};
+        if (toggle_button(ui, "outline", outline_button, "", outline_open)) toggle_outline();
+        const auto ink = outline_open ? ui.palette.accent : ui.palette.text;
+        const float ix = outline_button.x + 8, iy = y + (h - 14) / 2;
+        stroke_rect(ui, {ix, iy, 18, 14}, ink);
+        fill_rect(ui, {ix + 5, iy, 1, 14}, ink);
+        for (int i = 0; i < 3; ++i) fill_rect(ui, {ix + 8, iy + 3 + i*3.f, 7, 1}, ink);
+        const float left_end = outline_button.x + outline_button.w + 12.0f;
         const float right_start = dialect_rect.x - 12.0f;
         const float avail = right_start - left_end;
         if (avail > 40.0f) {
@@ -1304,6 +1324,12 @@ struct App {
                       y + (h - text_height(fonts.regular)) / 2.0f, ui.palette.text_dim);
         }
 
+        draw_caption();
+    }
+
+    void draw_caption() {
+        using namespace ui;
+        const float cap_w = 46.0f;
         if (button(ui, "win_min", caption_rects[0], "")) SDL_MinimizeWindow(window);
         const bool maximized = (SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED) != 0;
         if (button(ui, "win_max", caption_rects[1], "")) {
@@ -1327,9 +1353,6 @@ struct App {
                   cy - text_height(fonts.regular) / 2.0f, ui.palette.text);
     }
 
-    // Items flow left to right and wrap onto new rows when the window is too
-    
-
     bool dispatch(const SDL_Event& e) {
         md::EditKind kind = md::EditKind::Other;
         if (e.type == SDL_EVENT_TEXT_INPUT) {
@@ -1346,7 +1369,270 @@ struct App {
         }
         return running;
     }
-void diag_select(int index, bool edge) {
+    md::VisualHistory draft_history;
+    md::VisualDraft draft_original;
+    bool discard_pending = false;
+    std::string draft_warning;
+    bool follow_slot = true;
+    bool field_drag = false;
+    bool field_double_click = false;
+    float preview_x = 0, preview_y = 0, formula_size = 26;
+    int chart_first = 0;
+    ui::Rect grid_rect{};
+    bool visual_open() const { return formula_editor_open || diag_editor_open || chart_editor_open; }
+
+    void begin_draft() {
+        static_cast<md::VisualDraft&>(*this) = {};
+        draft_history = {};
+        draft_warning.clear();
+        discard_pending = false;
+        formula_slots.clear();
+        chart_slots.clear();
+        diag_slots.clear();
+        grid_rect = {};
+        chart_first = 0;
+        preview_x = preview_y = 0;
+        formula_size = 26;
+        follow_slot = true;
+        field_drag = field_double_click = false;
+        find_focus = dragging = scrollbar_dragging = false;
+        ui.open_popup.clear();
+        show_ctx_menu = false;
+    }
+
+    void cancel_draft() {
+        if (!same_content(draft_original) && !discard_pending) {
+            discard_pending = true;
+            return;
+        }
+        formula_editor_open = diag_editor_open = chart_editor_open = false;
+        status = tr("Правки объекта отменены", "Object edits discarded");
+    }
+
+    int& field_offset() {
+        return formula_editor_open ? formula_off : diag_editor_open ? diag_off : chart_off;
+    }
+
+    std::string* field_text() {
+        if (diag_editor_open) return diag_sel_text();
+        if (chart_editor_open) return chart_sel_text();
+        auto* n = md::node_at_path(formula_edit, formula_path);
+        return n && n->type == md::MathNode::Text ? &n->text : nullptr;
+    }
+
+    void field_insert(std::string text) {
+        if (text.empty()) return;
+        for (auto& ch : text)
+            if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+        if (auto* t = field_text()) erase_selection(*t, field_offset());
+        field_anchor = -1;
+        if (formula_editor_open)
+            formula_insert_symbol(text.c_str());
+        else if (diag_editor_open)
+            diag_insert_text(text.c_str());
+        else
+            chart_insert_text(text.c_str());
+    }
+
+    void connect_nodes(int target) {
+        if (diag_sel_edge || diag_sel < 0 || diag_sel >= int(diag_edit.nodes.size()) || target == diag_sel ||
+            target < 0 || target >= static_cast<int>(diag_edit.nodes.size()))
+            return;
+        md::DiagEdge edge;
+        edge.from = diag_edit.nodes.at(diag_sel).id;
+        edge.to = diag_edit.nodes[target].id;
+        diag_edit.edges.push_back(std::move(edge));
+        diag_select(static_cast<int>(diag_edit.edges.size()) - 1, true);
+    }
+
+    void chart_shift(int dir, bool copy) {
+        const int n = static_cast<int>(chart_edit.labels.size());
+        const int dest = chart_sel + dir;
+        if (chart_sel < 0 || dest < 0 || (copy ? n >= static_cast<int>(kMaxChartRows) : dest >= n)) return;
+        for (auto* column : {&chart_edit.labels, &chart_edit.values}) {
+            if (copy) {
+                const auto cell = column->at(chart_sel);
+                column->insert(column->begin() + dest, cell);
+            } else
+                std::swap((*column)[chart_sel], (*column)[dest]);
+        }
+        chart_select(dest, chart_sel_value);
+    }
+
+    void move_field(int dir) {
+        field_anchor = -1;
+        if (formula_editor_open)
+            formula_move_slot(dir);
+        else if (diag_editor_open)
+            diag_move_slot(dir);
+        else {
+            const int count = 2 * static_cast<int>(chart_edit.labels.size());
+            if (!count) return;
+            const int current = chart_sel < 0 ? (dir > 0 ? -1 : 0) : chart_sel * 2 + chart_sel_value;
+            const int next = (current + dir + count) % count;
+            chart_select(next / 2, next % 2);
+        }
+    }
+
+    // Paste a two-column spreadsheet range atomically, starting at the
+    // selected row. A malformed range must not overwrite any existing cells.
+    void paste_rows(const std::string& data) {
+        std::istringstream input(data);
+        std::string line;
+        std::vector<std::pair<std::string, std::string>> rows;
+        while (std::getline(input, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const auto tab = line.find('\t');
+            if (tab == std::string::npos || line.find('\t', tab + 1) != std::string::npos) {
+                draft_warning = tr("Ожидаются два столбца", "Expected two columns");
+                return;
+            }
+            rows.emplace_back(line.substr(0, tab), line.substr(tab + 1));
+            if (rows.size() + chart_sel > kMaxChartRows) {
+                draft_warning = tr("Вставка отменена. Максимум 12 рядов", "Paste cancelled. Maximum 12 rows");
+                return;
+            }
+        }
+        int i = chart_sel;
+        for (const auto& pair : rows) {
+            if (i == int(chart_edit.labels.size())) chart_add_row();
+            chart_edit.labels[i] = pair.first;
+            chart_edit.values[i++] = pair.second;
+        }
+        if (!rows.empty()) chart_select(i - 1, true);
+    }
+
+    void draft_key(const SDL_KeyboardEvent& key) {
+        const auto k = key.key;
+        const bool ctrl = key.mod & SDL_KMOD_CTRL;
+        const bool shift = key.mod & SDL_KMOD_SHIFT;
+        int& off = field_offset();
+        auto* t = field_text();
+        const int len = t ? static_cast<int>(t->size()) : 0;
+        const auto [a, b] = field_range(off);
+        if (k == SDLK_RETURN || k == SDLK_KP_ENTER || (ctrl && k == SDLK_S)) {
+            if (formula_editor_open)
+                formula_apply();
+            else if (diag_editor_open)
+                diag_apply();
+            else
+                chart_apply();
+        } else if (ctrl && k == SDLK_A) {
+            field_anchor = 0;
+            off = len;
+        } else if (ctrl && (k == SDLK_C || k == SDLK_X)) {
+            if (!t || !len) return;
+            const std::string part = a == b ? *t : t->substr(a, b - a);
+            if (SDL_SetClipboardText(part.c_str()) && k == SDLK_X) {
+                if (a == b) {
+                    field_anchor = 0;
+                    off = len;
+                }
+                erase_selection(*t, off);
+            }
+        } else if (ctrl && k == SDLK_V) {
+            char* clip = SDL_GetClipboardText();
+            if (clip) {
+                const std::string data(clip);
+                if (chart_editor_open && chart_sel >= 0 && data.find('\t') != std::string::npos)
+                    paste_rows(data);
+                else
+                    field_insert(data);
+            }
+            SDL_free(clip);
+        } else if (ctrl && k == SDLK_DELETE) {
+            field_anchor = -1;
+            if (formula_editor_open)
+                formula_delete_element();
+            else if (diag_editor_open)
+                diag_delete_element();
+            else if (chart_sel >= 0)
+                chart_delete_row();
+        } else if (k == SDLK_DELETE || k == SDLK_BACKSPACE) {
+            if (!t || erase_selection(*t, off)) return;
+            if (k == SDLK_BACKSPACE && off > 0) {
+                const int start = md::prev_char(*t, off);
+                t->erase(start, off - start);
+                off = start;
+            } else if (k == SDLK_DELETE && off < len) {
+                t->erase(off, md::next_char(*t, off) - off);
+            }
+        } else if (k == SDLK_TAB) {
+            move_field(shift ? -1 : 1);
+        } else if (k == SDLK_UP || k == SDLK_DOWN) {
+            const int dir = k == SDLK_UP ? -1 : 1;
+            if (!chart_editor_open)
+                move_field(dir);
+            else if (key.mod & SDL_KMOD_ALT)
+                chart_shift(dir, false);
+            else if (chart_sel + dir >= 0 && chart_sel + dir < static_cast<int>(chart_edit.labels.size()))
+                chart_select(chart_sel + dir, chart_sel_value);
+        } else if (k == SDLK_LEFT || k == SDLK_RIGHT || k == SDLK_HOME || k == SDLK_END) {
+            if (shift && field_anchor < 0) field_anchor = off;
+            if (!shift) field_anchor = -1;
+            if (k == SDLK_HOME)
+                off = 0;
+            else if (k == SDLK_END)
+                off = len;
+            else if (!shift && a != b)
+                off = k == SDLK_LEFT ? a : b;
+            else if (k == SDLK_LEFT && off > 0)
+                off = md::prev_char(*t, off);
+            else if (k == SDLK_RIGHT && off < len)
+                off = md::next_char(*t, off);
+            else if (!shift)
+                move_field(k == SDLK_LEFT ? -1 : 1);
+        } else if (k == SDLK_INSERT) {
+            field_anchor = -1;
+            if (chart_editor_open)
+                chart_add_row();
+            else if (diag_editor_open)
+                shift ? diag_add_node() : diag_add_edge();
+            else
+                formula_add_slot_after();
+        } else if (ctrl && k == SDLK_D && chart_editor_open) {
+            chart_shift(1, true);
+        } else if (ctrl && formula_editor_open) {
+            if (k == SDLK_SLASH) formula_insert_node("frac");
+            if (k == SDLK_R) formula_insert_node("sqrt");
+        }
+    }
+
+    void handle_draft_input(const SDL_Event& e) {
+        field_drag = false;
+        draft_warning.clear();
+        if (e.type == SDL_EVENT_KEY_DOWN) {
+            const auto& key = e.key;
+            if (key.key != SDLK_ESCAPE) ui.open_popup.clear();
+            if (key.key == SDLK_ESCAPE) {
+                if (!ui.open_popup.empty())
+                    ui.open_popup.clear();
+                else if (!key.repeat)
+                    cancel_draft();
+                return;
+            }
+            if (discard_pending) {
+                discard_pending = false;
+                return;
+            }
+            if ((key.mod & SDL_KMOD_CTRL) && (key.key == SDLK_Z || key.key == SDLK_Y)) {
+                draft_history.step(*this, key.key == SDLK_Y || (key.mod & SDL_KMOD_SHIFT));
+                follow_slot = true;
+                return;
+            }
+        }
+        if (discard_pending) return;
+        md::VisualDraft before = *this;
+        if (e.type == SDL_EVENT_TEXT_INPUT) {
+            if (e.text.text[0] != '\t') field_insert(e.text.text);
+        } else
+            draft_key(e.key);
+        if (visual_open()) draft_history.record(std::move(before), *this);
+        follow_slot = true;
+    }
+
+    void diag_select(int index, bool edge) {
+        field_anchor = -1;
         diag_sel = index;
         diag_sel_edge = edge;
         std::string* t = diag_sel_text();
@@ -1356,10 +1642,12 @@ void diag_select(int index, bool edge) {
     void diag_open_new() {
         formula_editor_open = false;
         chart_editor_open = false;
+        begin_draft();
         diag_editor_open = true;
         diag_block = -1;
         diag_edit = md::diag_new();
         diag_select(0, false);
+        draft_original = *this;
         status = tr("Редактор диаграмм: выберите элемент и вводите текст",
                     "Diagram Editor: select an element and type text");
     }
@@ -1385,6 +1673,7 @@ void diag_select(int index, bool edge) {
         }
         formula_editor_open = false;
         chart_editor_open = false;
+        begin_draft();
         diag_editor_open = true;
         diag_block = block_index;
         diag_edit = std::move(model);
@@ -1392,6 +1681,7 @@ void diag_select(int index, bool edge) {
             diag_edit = md::diag_new();
         }
         diag_select(0, false);
+        draft_original = *this;
         status = tr("Редактор диаграмм: клик по элементу — выбор, ввод — текст",
                     "Diagram Editor: click element to select, type to edit label");
         return true;
@@ -1482,37 +1772,26 @@ void diag_select(int index, bool edge) {
         diag_off += static_cast<int>(std::string(sym).size());
     }
 
-    // Backspace deletes one utf-8 code point of the selected label.
-    void diag_backspace() {
-        std::string* t = diag_sel_text();
-        if (t == nullptr || diag_off <= 0) return;
-        size_t p = static_cast<size_t>(diag_off);
-        --p;
-        while (p > 0 && (static_cast<unsigned char>((*t)[p]) & 0xC0) == 0x80) --p;
-        t->erase(p, static_cast<size_t>(diag_off) - p);
-        diag_off = static_cast<int>(p);
-    }
-
-    // Tab walks the elements in drawing order.
     void diag_move_slot(int dir) {
-        if (diag_slots.empty()) return;
-        int cur = 0;
-        for (size_t i = 0; i < diag_slots.size(); ++i) {
-            if (diag_slots[i].index == diag_sel && diag_slots[i].edge == diag_sel_edge) {
-                cur = static_cast<int>(i);
-                break;
-            }
-        }
-        int next = cur + dir;
-        if (next < 0) next = static_cast<int>(diag_slots.size()) - 1;
-        if (next >= static_cast<int>(diag_slots.size())) next = 0;
-        const md::diagdraw::Slot& s = diag_slots[static_cast<size_t>(next)];
-        diag_select(s.index, s.edge);
+        const int nodes = static_cast<int>(diag_edit.nodes.size());
+        const int total = nodes + static_cast<int>(diag_edit.edges.size());
+        if (!total) return;
+        const int next = (diag_sel + (diag_sel_edge ? nodes : 0) + dir + total) % total;
+        diag_select(next < nodes ? next : next - nodes, next >= nodes);
     }
 
     // Writes the picture back to the block as mermaid code — the only place
     // the code exists besides the file itself.
     void diag_apply() {
+        if (diag_edit.nodes.empty()) {
+            draft_warning = tr("Добавьте узел", "Add a node");
+            return;
+        }
+        if (diag_block >= 0 && same_content(draft_original)) {
+            diag_editor_open = false;
+            status = tr("Без изменений", "No changes");
+            return;
+        }
         const std::string code = md::diag_to_mermaid(diag_edit);
         if (diag_block >= 0 && diag_block < static_cast<int>(doc.blocks.size())) {
             md::Block& b = doc.blocks[static_cast<size_t>(diag_block)];
@@ -1533,27 +1812,17 @@ void diag_select(int index, bool edge) {
             history.commit(doc, editor.caret(), editor.anchor(), md::EditKind::Other);
             status = tr("Диаграмма вставлена", "Diagram inserted");
         }
-        doc_dirty = true;
-        modified = true;
+        mark_edited();
+        reveal_caret = true;
         diag_editor_open = false;
     }
 
     void draw_diag_editor() {
         if (!diag_editor_open) return;
         using namespace ui;
-        const float w = static_cast<float>(width);
-        const float h = static_cast<float>(height);
-        const float ow = w - 40.0f;
-        const float oh = std::min(430.0f, h - toolbar_h - 40.0f);
-        const float ox = 20.0f;
-        const float oy = toolbar_h + 20.0f;
-        ui::fill_rounded_rect(ui, {ox, oy, ow, oh}, 10.0f, ui.palette.panel_bg);
-        ui::stroke_rect(ui, {ox, oy, ow, oh}, ui.palette.panel_border);
-        ui::draw_text(ui, fonts.bold,
-                  diag_block >= 0 ? tr("Редактор диаграммы", "Edit Diagram")
-                                  : tr("Новая диаграмма", "New Diagram"),
-                  ox + 16.0f, oy + 10.0f, ui.palette.text);
-
+        const float ow = static_cast<float>(width);
+        const float ox = 0;
+        const float oy = kTitleH - 32;
         const bool flow = diag_edit.kind == md::DiagKind::Flowchart;
         const bool node_sel = !diag_sel_edge && diag_sel >= 0
             && diag_sel < static_cast<int>(diag_edit.nodes.size());
@@ -1571,8 +1840,8 @@ void diag_select(int index, bool edge) {
             if (button(ui, id, {tx, ty, bw, 30.0f}, label, enabled)) act();
             tx += bw + 6.0f;
         };
-        auto row_toggle = [&](const char* id, const char* label, bool active,
-                              bool enabled, const std::function<void()>& act) {
+        auto row_toggle = [&](const char* id, const char* label, bool active, bool enabled,
+                              const std::function<void()>& act) {
             const float bw = text_width(fonts.regular, label) + 20.0f;
             if (tx + bw > ox + ow - 18.0f) {
                 tx = ox + 18.0f;
@@ -1582,19 +1851,29 @@ void diag_select(int index, bool edge) {
             tx += bw + 6.0f;
         };
 
-        row_button("d_node", tr("Узел", "Node"), true, [&]() { diag_add_node(); });
-        row_button("d_edge", tr("Связь", "Edge"), true, [&]() { diag_add_edge(); });
-        const bool shapes_on = node_sel && flow;
-        row_button("d_shape_box", tr("Прямоугольник", "Rectangle"), shapes_on,
-                   [&]() { diag_set_shape(md::DiagShape::Box); });
-        row_button("d_shape_round", tr("Скруглённый", "Rounded"), shapes_on,
-                   [&]() { diag_set_shape(md::DiagShape::Rounded); });
-        row_button("d_shape_diamond", tr("Ромб", "Diamond"), shapes_on,
-                   [&]() { diag_set_shape(md::DiagShape::Diamond); });
-        row_button("d_shape_ellipse", tr("Эллипс", "Ellipse"), shapes_on,
-                   [&]() { diag_set_shape(md::DiagShape::Ellipse); });
-        row_button("d_shape_stadium", tr("Стадион", "Stadium"), shapes_on,
-                   [&]() { diag_set_shape(md::DiagShape::Stadium); });
+        row_button("d_node", tr("+ Узел", "+ Node"), true, [&]() { diag_add_node(); });
+        row_button("d_edge", tr("+ Шаг", "+ Step"), true, [&]() { diag_add_edge(); });
+        row_button("d_delete", tr("Удалить", "Delete"), diag_sel >= 0, [&]() { diag_delete_element(); });
+        if (diag_sel_edge && diag_sel >= 0 && diag_sel < int(diag_edit.edges.size())) {
+            auto& edge = diag_edit.edges[diag_sel];
+            row_toggle("d_dash", tr("Пунктир", "Dashed"), edge.dashed, true,
+                       [&]() { edge.dashed = !edge.dashed; });
+            row_button("d_reverse", tr("Развернуть", "Reverse"), true,
+                       [&]() { std::swap(edge.from, edge.to); });
+        } else if (flow) {
+            const std::vector<std::string> shapes = {tr("Прямоугольник", "Rectangle"),
+                                                     tr("Скруглённый", "Rounded"), tr("Ромб", "Diamond"),
+                                                     tr("Эллипс", "Ellipse"), tr("Стадион", "Stadium")};
+            if (node_sel && diag_sel >= 0 && diag_sel < int(diag_edit.nodes.size())) {
+                const auto shape = diag_edit.nodes[diag_sel].shape;
+                const int picked = menu(ui, "node_shape", {tx, ty, 164, 30},
+                                        (shapes[static_cast<int>(shape)] + " ↓").c_str(), shapes, 180);
+                if (picked >= 0) {
+                    diag_set_shape(static_cast<md::DiagShape>(picked));
+                    ui.input.released = false;
+                }
+            }
+        }
         ty += 34.0f;
 
         // --- kind and direction ---
@@ -1603,61 +1882,117 @@ void diag_select(int index, bool edge) {
                    [&]() { diag_edit.kind = md::DiagKind::Flowchart; });
         row_toggle("d_seq", tr("Последовательность", "Sequence"), !flow, true,
                    [&]() { diag_edit.kind = md::DiagKind::Sequence; });
-        row_toggle("d_dir",
-                   flow ? (diag_edit.lr ? tr("Направление: вправо →", "Direction: Right →")
-                                        : tr("Направление: вниз ↓", "Direction: Down ↓"))
-                        : tr("Направление: вправо →", "Direction: Right →"),
-                   diag_edit.lr, flow, [&]() { diag_edit.lr = !diag_edit.lr; });
-        ty += 34.0f;
+        row_toggle("d_dir", diag_edit.lr ? tr("Вправо →", "Right →") : tr("Вниз ↓", "Down ↓"), diag_edit.lr,
+                   flow, [&]() { diag_edit.lr = !diag_edit.lr; });
+        ty += 40.f;
 
-        // --- diagram canvas ---
-        const float canvas_h = std::max(64.0f, oh - (ty - oy) - 56.0f);
-        const Rect canvas{ox + 18.0f, ty, ow - 36.0f, canvas_h};
-        ui::fill_rect(ui, canvas, ui.palette.window_bg);
-        ui::stroke_rect(ui, canvas, ui.palette.panel_border);
-
-        // Click on an element (checked against the previous frame's rects).
-        if (ui.input.released && contains(canvas, ui.input.mouse_x, ui.input.mouse_y)) {
+        const Rect canvas{18, ty, ow - 36, height - ty - 122};
+        if (ui.input.released && contains(canvas, ui.input.mouse_x, ui.input.mouse_y) &&
+            !ui::pointer_over_popup(ui)) {
             for (const auto& slot : diag_slots) {
-                if (contains(slot.rect, ui.input.mouse_x, ui.input.mouse_y)) {
+                if (!contains(slot.rect, ui.input.mouse_x, ui.input.mouse_y)) continue;
+                if (!slot.edge && (SDL_GetModState() & SDL_KMOD_CTRL))
+                    connect_nodes(slot.index);
+                else if (slot.index >= 0 &&
+                         slot.index < int(slot.edge ? diag_edit.edges.size() : diag_edit.nodes.size()))
                     diag_select(slot.index, slot.edge);
-                    break;
-                }
+                break;
             }
         }
-
-        // Render the picture; collect clickable elements.
-        diag_slots.clear();
-        md::diagdraw::Selection sel;
-        sel.index = diag_sel;
-        sel.edge = diag_sel_edge;
-        md::diagdraw::render(&ui, fontbook, diag_edit,
-                             canvas.x + 14.0f, canvas.y + 10.0f, canvas.w - 28.0f,
-                             diag_sel >= 0 ? &sel : nullptr, &diag_slots);
-        ui::draw_text(ui, fonts.regular,
-                  tr("Клик по элементу — выбор, ввод — текст, Tab — следующий, Delete — удалить элемент, Esc — закрыть",
-                     "Click element to select, type to edit, Tab — next, Delete — remove element, Esc — close"),
-                  canvas.x + 4.0f, canvas.y + canvas_h - 17.0f, ui.palette.text_dim);
-
-        // --- apply / delete / cancel ---
-        const float by = oy + oh - 40.0f;
-        if (button(ui, "d_apply", {ox + 18.0f, by, 130.0f, 30.0f},
-                   diag_block >= 0 ? tr("Сохранить", "Save") : tr("Вставить", "Insert"))) {
-            diag_apply();
-        }
-        if (button(ui, "d_delete", {ox + 156.0f, by, 150.0f, 30.0f},
-                   tr("Удалить элемент", "Delete Element"), diag_sel >= 0)) {
-            diag_delete_element();
-        }
-        if (button(ui, "d_cancel", {ox + 314.0f, by, 110.0f, 30.0f}, tr("Отмена", "Cancel"))) {
-            diag_editor_open = false;
-            status = tr("Редактор диаграмм закрыт", "Diagram editor closed");
-        }
+        const float max_w = canvas.w - 28;
+        const auto size = md::diagdraw::render(nullptr, fontbook, diag_edit, 0, 0, max_w, nullptr, nullptr);
+        begin_preview(canvas, size.w, size.h);
+        md::diagdraw::Selection sel{diag_sel, diag_sel_edge};
+        md::diagdraw::render(&ui, fontbook, diag_edit, canvas.x + (canvas.w - size.w) / 2,
+                             canvas.y + 12 - preview_y, max_w, diag_sel >= 0 ? &sel : nullptr, &diag_slots);
+        SDL_SetRenderClipRect(renderer, nullptr);
+        for (const auto& slot : diag_slots)
+            if (slot.index == diag_sel && slot.edge == diag_sel_edge) reveal_slot(canvas, slot.rect);
     }
-void handle_key(const SDL_KeyboardEvent& key) {
+
+    void handle_key(const SDL_KeyboardEvent& key) {
         const bool shift = (key.mod & SDL_KMOD_SHIFT) != 0;
         const bool ctrl = (key.mod & SDL_KMOD_CTRL) != 0;
         using Move = md::Editor::Move;
+        const auto k = key.key;
+        if (k == SDLK_PAGEUP || k == SDLK_PAGEDOWN) {
+            if (doc_dirty || layout.lines.empty()) return;
+            float x = 0;
+            const int index = md::locate_caret(doc, layout, fontbook, editor.caret(), &x);
+            if (index < 0) return;
+            const auto& line = layout.lines[index];
+            const float distance = std::max(line.height, doc_viewport.h - line.height);
+            const float dy = k == SDLK_PAGEUP ? -distance : distance;
+            // Snap to the closest line. Hit testing a gap directly always
+            // chooses the following line, accumulating drift on Page Up.
+            const float target = line.y + dy;
+            const auto nearest = std::min_element(layout.lines.begin(), layout.lines.end(),
+                [target](const md::Line& a, const md::Line& b) {
+                    return std::abs(a.y - target) < std::abs(b.y - target);
+                });
+            editor.click(layout, fontbook, x, nearest->y + nearest->height/2, shift);
+            scroll_y = std::clamp(scroll_y + nearest->y - line.y, 0.f, max_scroll);
+            ensure_caret_visible();
+            return;
+        }
+        if (ctrl && (k == SDLK_UP || k == SDLK_DOWN)) {
+            editor.move_paragraph(k == SDLK_DOWN, shift);
+            reveal_caret = true;
+            return;
+        }
+        if ((key.mod & SDL_KMOD_ALT) && (k == SDLK_UP || k == SDLK_DOWN)) {
+            editor.rearrange(k == SDLK_UP ? -1 : 1, shift);
+            reveal_caret = true;
+            return;
+        }
+        if (ctrl && (k == SDLK_LEFT || k == SDLK_RIGHT || k == SDLK_BACKSPACE || k == SDLK_DELETE)) {
+            editor.move_word(k == SDLK_RIGHT || k == SDLK_DELETE, shift,
+                             k == SDLK_BACKSPACE || k == SDLK_DELETE);
+            reveal_caret = true;
+            return;
+        }
+        if (ctrl && (k == SDLK_RETURN || k == SDLK_KP_ENTER) &&
+            (editor.caret_block().task != md::Task::None || editor.has_selection())) {
+            editor.toggle_tasks(true);
+            return;
+        }
+        if (ctrl && shift && k == SDLK_X) {
+            if (gfm()) editor.toggle_tasks(false);
+            else status = tr("Для задач выберите GFM", "Choose GFM for tasks");
+            return;
+        }
+        if (ctrl && k == SDLK_D) {
+            editor.rearrange(1, true);
+            reveal_caret = true;
+            return;
+        }
+        if (ctrl && shift && k == SDLK_5) {
+            editor.toggle_style(md::StyleStrike);
+            return;
+        }
+        if (ctrl && (k == SDLK_PLUS || k == SDLK_EQUALS || k == SDLK_KP_PLUS ||
+                     k == SDLK_MINUS || k == SDLK_KP_MINUS || k == SDLK_0 || k == SDLK_KP_0)) {
+            const bool reset = k == SDLK_0 || k == SDLK_KP_0;
+            const float step = k == SDLK_MINUS || k == SDLK_KP_MINUS ? -.1f : .1f;
+            zoom_to(reset ? 1.f : std::round((zoom + step)*10)/10, doc_viewport.y + doc_viewport.h/2);
+            return;
+        }
+        if (k == SDLK_F3 || (ctrl && k == SDLK_G)) {
+            if (find_open) {
+                find_step(!shift);
+            } else if (find_query.empty()) {
+                open_find(false);
+            } else {
+                find_open = true;
+                find_focus = false;
+                find_replace_mode = false;
+                const auto previous = editor.selection();
+                find_query_changed();
+                if (shift || (editor.has_selection() && editor.selection() == previous))
+                    find_step(!shift);
+            }
+            return;
+        }
         switch (key.key) {
             case SDLK_LEFT: editor.move(layout, fontbook, Move::Left, shift); ensure_caret_visible(); break;
             case SDLK_RIGHT: editor.move(layout, fontbook, Move::Right, shift); ensure_caret_visible(); break;
@@ -2008,6 +2343,7 @@ void handle_key(const SDL_KeyboardEvent& key) {
         find_focus = true;
         find_replace_mode = replace;
         find_field = 0;
+        find_selected = !find_query.empty();
         find_query_changed();
     }
 
@@ -2046,7 +2382,7 @@ void handle_key(const SDL_KeyboardEvent& key) {
         const md::Match& m = find_matches[static_cast<size_t>(index)];
         editor.set_caret(m.begin);
         editor.set_caret(m.end, true);
-        ensure_caret_visible();
+        reveal_caret = true;
     }
 
     void find_step(bool forward) {
@@ -2084,7 +2420,7 @@ void handle_key(const SDL_KeyboardEvent& key) {
             find_query_changed();
             return;
         }
-        editor.insert_text(find_replacement);
+        editor.replace_match(find_replacement);
         mark_edited();
         find_query_changed();
     }
@@ -2099,7 +2435,7 @@ void handle_key(const SDL_KeyboardEvent& key) {
         for (auto it = matches.rbegin(); it != matches.rend(); ++it) {
             editor.set_caret(it->begin);
             editor.set_caret(it->end, true);
-            editor.insert_text(find_replacement);
+            editor.replace_match(find_replacement);
         }
         mark_edited();
         find_matches = md::find_all(doc, find_query);
@@ -2108,11 +2444,17 @@ void handle_key(const SDL_KeyboardEvent& key) {
     }
 
     void find_text_input(const std::string& text) {
+        if (find_selected) find_text().clear();
+        find_selected = false;
         find_text() += text;
         if (find_field == 0) find_query_changed();
     }
 
     void find_backspace() {
+        if (find_selected) {
+            find_text_input("");
+            return;
+        }
         std::string& t = find_text();
         if (!t.empty()) {
             size_t start = t.size() - 1;
@@ -2126,6 +2468,10 @@ void handle_key(const SDL_KeyboardEvent& key) {
         const bool shift = (key.mod & SDL_KMOD_SHIFT) != 0;
         const bool ctrl = (key.mod & SDL_KMOD_CTRL) != 0;
         switch (key.key) {
+            case SDLK_A: if (ctrl) find_selected = true; break;
+            case SDLK_DELETE: if (find_selected) find_text_input(""); break;
+            case SDLK_F3: find_step(!shift); break;
+            case SDLK_G: if (ctrl) find_step(!shift); break;
             case SDLK_RETURN:
             case SDLK_KP_ENTER:
                 if (find_replace_mode && find_field == 1) {
@@ -2136,7 +2482,10 @@ void handle_key(const SDL_KeyboardEvent& key) {
                 }
                 break;
             case SDLK_TAB:
-                if (find_replace_mode) find_field = 1 - find_field;
+                if (find_replace_mode) {
+                    find_field = 1 - find_field;
+                    find_selected = true;
+                }
                 break;
             case SDLK_BACKSPACE: find_backspace(); break;
             case SDLK_V:
@@ -2147,8 +2496,7 @@ void handle_key(const SDL_KeyboardEvent& key) {
                     for (char& c : t) {
                         if (c == '\n' || c == '\r') c = ' ';
                     }
-                    find_text() += t;
-                    if (find_field == 0) find_query_changed();
+                    find_text_input(t);
                 }
                 break;
             case SDLK_F: if (ctrl) open_find(false); break;
@@ -2160,7 +2508,10 @@ void handle_key(const SDL_KeyboardEvent& key) {
     void find_click(float x, float y) {
         find_focus = true;
         for (int i = 0; i < 2; ++i) {
-            if (ui::contains(find_field_rect[i], x, y)) find_field = i;
+            if (ui::contains(find_field_rect[i], x, y)) {
+                find_field = i;
+                find_selected = false;
+            }
         }
     }
 
@@ -2175,6 +2526,9 @@ void handle_key(const SDL_KeyboardEvent& key) {
             draw_text(ui, fonts.regular, placeholder, r.x + 8.0f, ty, ui.palette.text_dim);
         } else {
             const std::string shown = fit_text(fonts.regular, text, max_w);
+            if (focused && find_selected && !link_open)
+                fill_rect(ui, {r.x+7, ty, text_width(fonts.regular, shown)+2, text_height(fonts.regular)},
+                          ui.palette.button_active);
             draw_text(ui, fonts.regular, shown, r.x + 8.0f, ty, ui.palette.text);
         }
         if (focused && (SDL_GetTicks() / 530) % 2 == 0) {
@@ -2218,8 +2572,8 @@ void handle_key(const SDL_KeyboardEvent& key) {
                       find_matches.empty() ? ui.palette.text_dim : ui.palette.text);
         }
 
-        if (button(ui, "find_prev", prev_r, "<")) find_step(false);
-        if (button(ui, "find_next", next_r, ">")) find_step(true);
+        if (button(ui, "find_prev", prev_r, "↑", !find_matches.empty())) find_step(false);
+        if (button(ui, "find_next", next_r, "↓", !find_matches.empty())) find_step(true);
         if (button(ui, "find_close", close_r, "×")) close_find();
 
         if (replace) {
@@ -2239,33 +2593,71 @@ void handle_key(const SDL_KeyboardEvent& key) {
 
     void toggle_outline() {
         outline_open = !outline_open;
+        outline_offset = 0;
         if (!outline_open) outline_rows.clear();
     }
 
     void draw_outline(ui::Rect side) {
         using namespace ui;
+        outline_rect = side;
         fill_rect(ui, side, ui.palette.panel_bg);
+        if (button(ui, "hide_outline", {side.x + side.w - 34, side.y + 6, 26, 26}, "×")) {
+            toggle_outline();
+            return;
+        }
         fill_rect(ui, {side.x + side.w - 1.0f, side.y, 1.0f, side.h}, ui.palette.panel_border);
         draw_text(ui, fonts.bold, tr("Оглавление", "Outline"), side.x + 12.0f, side.y + 10.0f,
                   ui.palette.text);
 
         outline_rows.clear();
-        const float row_h = 22.0f;
-        float y = side.y + 40.0f;
+        const float row_h = 31.0f;
+        float y = side.y + 44.0f;
+        int count = 0, current = -1, tasks = 0, done = 0;
+        for (int i = 0; i < static_cast<int>(doc.blocks.size()); ++i) {
+            if (doc.blocks[i].task != md::Task::None) ++tasks;
+            if (doc.blocks[i].task == md::Task::Done) ++done;
+            if (doc.blocks[i].type != md::BlockType::Heading) continue;
+            if (i <= editor.caret().block) current = i;
+            ++count;
+        }
+        float rows_h = side.h - 44;
+        if (tasks && rows_h > 110) {
+            rows_h -= 60;
+            const float bottom = side.y + side.h;
+            const std::string label = std::string(tr("Задачи", "Tasks")) + "   "
+                                    + std::to_string(done) + " / " + std::to_string(tasks);
+            draw_text(ui, fonts.bold, label, side.x + 14, bottom - 49, ui.palette.text);
+            Rect bar{side.x + 14, bottom - 21, side.w - 28, 5};
+            fill_rounded_rect(ui, bar, 2, ui.palette.panel_border);
+            bar.w *= static_cast<float>(done) / tasks;
+            if (done) fill_rounded_rect(ui, bar, 2, ui.palette.accent);
+        }
+        const int capacity = std::max(1, static_cast<int>(rows_h / row_h));
+        outline_offset = std::clamp(outline_offset, 0, std::max(0, count - capacity));
+        if (count > capacity) {
+            const float unit = rows_h / count;
+            fill_rounded_rect(ui, {side.x + side.w - 5, y + outline_offset*unit, 3, capacity*unit},
+                              1, ui.palette.text_dim);
+        }
+        int index = 0;
         for (size_t bi = 0; bi < doc.blocks.size(); ++bi) {
             const md::Block& block = doc.blocks[bi];
             if (block.type != md::BlockType::Heading) continue;
-            if (y + row_h > side.y + side.h) break;
+            if (index++ < outline_offset) continue;
+            if (y + row_h > side.y + 44 + rows_h) break;
             const Rect row{side.x + 6.0f, y, side.w - 13.0f, row_h};
             std::string title;
             for (const md::Inline& inl : block.inlines) title += inl.text;
             if (title.empty()) title = tr("(пустой заголовок)", "(empty heading)");
             const float indent = 8.0f + (std::clamp(block.level, 1, 6) - 1) * 12.0f;
-            if (contains(row, ui.input.mouse_x, ui.input.mouse_y)) {
-                fill_rounded_rect(ui, row, 4.0f, ui.palette.button_hover);
-            }
-            draw_text(ui, fonts.regular, fit_text(fonts.regular, title, row.w - indent - 6.0f),
-                      row.x + indent, y + 3.0f, ui.palette.text);
+            const bool active = current == static_cast<int>(bi);
+            const bool hover = contains(row, ui.input.mouse_x, ui.input.mouse_y);
+            if (active || hover)
+                fill_rounded_rect(ui, row, 5, hover ? ui.palette.button_hover : ui.palette.button_active);
+            if (active) fill_rect(ui, {row.x, y + 5, 3, row_h - 10}, ui.palette.accent);
+            auto* font = block.level == 1 || active ? fonts.bold : fonts.regular;
+            draw_text(ui, font, fit_text(font, title, row.w - indent - 6),
+                      row.x + indent, y + (row_h - text_height(font))/2, ui.palette.text);
             outline_rows.push_back({row, static_cast<int>(bi)});
             y += row_h;
         }
@@ -2279,6 +2671,9 @@ void handle_key(const SDL_KeyboardEvent& key) {
     bool outline_click(float x, float y) {
         for (const auto& [row, block] : outline_rows) {
             if (!ui::contains(row, x, y)) continue;
+            if (block >= static_cast<int>(doc.blocks.size()) ||
+                doc.blocks[block].type != md::BlockType::Heading) return false;
+            find_focus = false;
             editor.set_caret(md::Pos{block, 0, 0});
             for (const md::Line& line : layout.lines) {
                 if (line.block != block) continue;
@@ -2322,9 +2717,10 @@ void handle_key(const SDL_KeyboardEvent& key) {
                   static_cast<float>(height) - toolbar_h - 28.0f};
         ui::fill_rect(ui, area, ui.palette.window_bg);
         if (outline_open) {
-            draw_outline(Rect{area.x, area.y, kOutlineW, area.h});
-            area.x += kOutlineW;
-            area.w -= kOutlineW;
+            const float side_w = std::min(kOutlineW, area.w * .31f);
+            draw_outline(Rect{area.x, area.y, side_w, area.h});
+            area.x += side_w;
+            area.w -= side_w;
         }
 
         const float doc_zoom = text_zoom();
@@ -2358,6 +2754,10 @@ void handle_key(const SDL_KeyboardEvent& key) {
         }
         scroll_y = std::clamp(scroll_y, 0.0f, max_scroll);
         doc_viewport = viewport;
+        if (reveal_caret) {
+            reveal_caret = false;
+            ensure_caret_visible();
+        }
 
         md::EditView view;
         if (editor.has_selection()) {
@@ -2446,12 +2846,14 @@ void handle_key(const SDL_KeyboardEvent& key) {
     void formula_open_new() {
         diag_editor_open = false;
         chart_editor_open = false;
+        begin_draft();
         formula_editor_open = true;
         formula_block = -1;
         formula_edit = md::math_seq({});
         formula_path.clear();
         md::first_text_path(formula_edit, {}, formula_path);
         formula_off = 0;
+        draft_original = *this;
         status = tr("Редактор формул: выберите структуру и заполняйте поля",
                     "Formula Editor: choose a structure and fill the slots");
     }
@@ -2464,6 +2866,7 @@ void handle_key(const SDL_KeyboardEvent& key) {
         for (const md::Inline& inl : b.inlines) tex += inl.text;
         diag_editor_open = false;
         chart_editor_open = false;
+        begin_draft();
         formula_editor_open = true;
         formula_block = block_index;
         formula_edit = md::math_from_latex(tex);
@@ -2472,6 +2875,7 @@ void handle_key(const SDL_KeyboardEvent& key) {
         const md::MathNode* leaf = md::node_at_path(formula_edit, formula_path);
         formula_off = leaf && leaf->type == md::MathNode::Text
                           ? static_cast<int>(leaf->text.size()) : 0;
+        draft_original = *this;
         status = tr("Редактор формул: выберите поле и вводите символы",
                     "Formula Editor: click a slot and type symbols");
     }
@@ -2500,7 +2904,23 @@ void handle_key(const SDL_KeyboardEvent& key) {
     void formula_insert_node(const std::string& key) {
         md::MathNode* leaf = md::node_at_path(formula_edit, formula_path);
         md::MathNode node = formula_new_structure(key);
-        if (!leaf || leaf->type != md::MathNode::Text) {
+        const auto [start,end] = field_range(formula_off);
+        field_anchor = -1;
+        if (leaf && leaf->type == md::MathNode::Text && start < end && !node.slots.empty()) {
+            node.slots[0] = md::math_text(leaf->text.substr(start, end-start));
+            leaf->text.erase(start, end-start);
+            formula_off = start;
+        }
+        // Insert into the empty child itself, never alongside its parent.
+        if (leaf && leaf->type == md::MathNode::Seq && leaf->slots.empty()) {
+            leaf->slots.push_back(std::move(node));
+            auto path = formula_path;
+            path.push_back(0);
+            md::first_text_path(leaf->slots.front(), path, formula_path);
+            formula_off = 0;
+            return;
+        }
+        if (!leaf || leaf->type != md::MathNode::Text || formula_path.empty()) {
             formula_edit.slots.push_back(std::move(node));
             const int idx = static_cast<int>(formula_edit.slots.size()) - 1;
             formula_path.clear();
@@ -2527,7 +2947,7 @@ void handle_key(const SDL_KeyboardEvent& key) {
             int target_idx = slot_index;
             for (size_t i = 0; i < parent->slots.size(); ++i) {
                 if (static_cast<int>(i) == slot_index) {
-                    target_idx = static_cast<int>(out.size());
+                    target_idx = static_cast<int>(out.size()) + (before.empty() ? 0 : 1);
                     for (auto& r : repl) out.push_back(std::move(r));
                 } else {
                     out.push_back(std::move(parent->slots[i]));
@@ -2563,6 +2983,8 @@ void handle_key(const SDL_KeyboardEvent& key) {
 
     // Insert a binary/relational operator as its own separated element and open a fresh slot after it.
     void formula_insert_operator(const char* op) {
+        if (auto* text = field_text()) erase_selection(*text, formula_off);
+        field_anchor = -1;
         std::string op_str = std::string(" ") + op + " ";
         md::MathNode* leaf = md::node_at_path(formula_edit, formula_path);
         if (leaf && leaf->type == md::MathNode::Seq && leaf->slots.empty()) {
@@ -2613,6 +3035,7 @@ void handle_key(const SDL_KeyboardEvent& key) {
 
     // Add a new empty block at the end of the current sequence (or root) so the user can continue the formula.
     void formula_add_slot_after() {
+        field_anchor = -1;
         if (formula_edit.type != md::MathNode::Seq) {
             formula_edit = md::math_seq({std::move(formula_edit)});
         }
@@ -2649,44 +3072,10 @@ void handle_key(const SDL_KeyboardEvent& key) {
         formula_off += static_cast<int>(std::string(sym).size());
     }
 
-    // Backspace: delete one utf-8 code point; empty structures delete themselves.
-    void formula_backspace() {
-        md::MathNode* leaf = md::node_at_path(formula_edit, formula_path);
-        if (!leaf || leaf->type != md::MathNode::Text) return;
-        if (formula_off > 0) {
-            size_t p = static_cast<size_t>(formula_off);
-            --p;
-            while (p > 0 && (static_cast<unsigned char>(leaf->text[p]) & 0xC0) == 0x80) --p;
-            leaf->text.erase(p, static_cast<size_t>(formula_off) - p);
-            formula_off = static_cast<int>(p);
-            return;
-        }
-        if (formula_path.empty()) return;
-        std::vector<int> parent_path(formula_path.begin(), formula_path.end() - 1);
-        const int idx = formula_path.back();
-        md::MathNode* parent = md::node_at_path(formula_edit, parent_path);
-        if (!parent || idx <= 0) return;
-        md::MathNode& prev = parent->slots[static_cast<size_t>(idx) - 1];
-        if (prev.type != md::MathNode::Text && prev.type != md::MathNode::Seq
-            && md::math_is_empty(prev)) {
-            parent->slots.erase(parent->slots.begin() + (idx - 1));
-            return;
-        }
-        std::vector<int> prev_path = parent_path;
-        prev_path.push_back(idx - 1);
-        std::vector<int> tp;
-        md::first_text_path(prev, prev_path, tp);
-        if (!tp.empty()) {
-            const md::MathNode* t = md::node_at_path(formula_edit, tp);
-            formula_path = tp;
-            formula_off = t && t->type == md::MathNode::Text
-                              ? static_cast<int>(t->text.size()) : 0;
-        }
-    }
-
     // Delete the immediate element (structure or symbol run) the caret sits in,
     // never wiping out the entire formula when editing inside a nested structure.
     void formula_delete_element() {
+        field_anchor = -1;
         if (formula_edit.type != md::MathNode::Seq) {
             formula_edit = md::math_seq({});
             formula_path = {};
@@ -2778,20 +3167,27 @@ void handle_key(const SDL_KeyboardEvent& key) {
         }
     }
 
-    // Move caret to next/previous slot in drawing order.
+    // Use the live tree: Tab can arrive before the first frame after insertion.
     void formula_move_slot(int dir) {
-        if (formula_slots.empty()) return;
-        int cur = 0;
-        for (size_t i = 0; i < formula_slots.size(); ++i) {
-            if (formula_slots[i].path == formula_path) { cur = static_cast<int>(i); break; }
-        }
-        int next = cur + dir;
-        if (next < 0) next = static_cast<int>(formula_slots.size()) - 1;
-        if (next >= static_cast<int>(formula_slots.size())) next = 0;
-        formula_path = formula_slots[static_cast<size_t>(next)].path;
-        const md::MathNode* leaf = md::node_at_path(formula_edit, formula_path);
-        formula_off = leaf && leaf->type == md::MathNode::Text
-                          ? static_cast<int>(leaf->text.size()) : 0;
+        field_anchor = -1;
+        std::vector<std::vector<int>> paths;
+        std::vector<int> path;
+        auto visit = [&](auto& self, const md::MathNode& n) -> void {
+            if (n.type == md::MathNode::Text || (n.type == md::MathNode::Seq && n.slots.empty()))
+                paths.push_back(path);
+            for (int i = 0; i < int(n.slots.size()); ++i) {
+                path.push_back(i);
+                self(self, n.slots[i]);
+                path.pop_back();
+            }
+        };
+        visit(visit, formula_edit);
+        if (paths.empty()) return;
+        const int cur = int(std::find(paths.begin(), paths.end(), formula_path) - paths.begin());
+        const int count = int(paths.size());
+        formula_path = paths[(cur + dir + count) % count];
+        auto* t = field_text();
+        formula_off = t ? int(t->size()) : 0;
     }
 
     // Puts the formula into the text at the caret as an inline "$...$" run. The
@@ -2844,6 +3240,11 @@ void handle_key(const SDL_KeyboardEvent& key) {
     }
 
     void formula_apply() {
+        if (formula_block >= 0 && same_content(draft_original)) {
+            formula_editor_open = false;
+            status = tr("Без изменений", "No changes");
+            return;
+        }
         std::string inner = md::math_to_latex(formula_edit); // "$$...$$"
         if (inner.size() >= 4) inner = inner.substr(2, inner.size() - 4);
         if (inner.empty() || inner == "\\,") inner = " ";
@@ -2865,27 +3266,17 @@ void handle_key(const SDL_KeyboardEvent& key) {
             history.commit(doc, editor.caret(), editor.anchor(), md::EditKind::Other);
             status = tr("Формула вставлена", "Formula inserted");
         }
-        doc_dirty = true;
-        modified = true;
+        mark_edited();
+        reveal_caret = true;
         formula_editor_open = false;
     }
 
     void draw_formula_editor() {
         if (!formula_editor_open) return;
         using namespace ui;
-        const float w = static_cast<float>(width);
-        const float h = static_cast<float>(height);
-        const float ow = w - 40.0f;
-        const float oh = std::min(460.0f, h - toolbar_h - 40.0f);
-        const float ox = 20.0f;
-        const float oy = toolbar_h + 20.0f;
-        ui::fill_rounded_rect(ui, {ox, oy, ow, oh}, 10.0f, ui.palette.panel_bg);
-        ui::stroke_rect(ui, {ox, oy, ow, oh}, ui.palette.panel_border);
-        ui::draw_text(ui, fonts.bold,
-                  formula_block >= 0 ? tr("Редактор формулы", "Edit Formula")
-                                     : tr("Новая формула", "New Formula"),
-                  ox + 16.0f, oy + 10.0f, ui.palette.text);
-
+        const float ow = static_cast<float>(width);
+        const float ox = 0;
+        const float oy = kTitleH - 32;
         // --- structure buttons ---
         struct SBtn { const char* id; const char* lbl_ru; const char* lbl_en; };
         static const SBtn structs[] = {
@@ -2942,66 +3333,59 @@ void handle_key(const SDL_KeyboardEvent& key) {
             if (tx + bw > ox + ow - 18.0f) { tx = ox + 18.0f; ty += 30.0f; }
             if (button(ui, ("fsym_" + std::string(sym)).c_str(),
                        {tx, ty, bw, 26.0f}, sym)) {
-                formula_insert_symbol(sym);
+                field_insert(sym);
             }
             tx += bw + 5.0f;
         }
         ty += 32.0f;
 
-        // --- formula canvas ---
-        const float canvas_h = std::max(64.0f, oh - (ty - oy) - 56.0f);
-        const Rect canvas{ox + 18.0f, ty, ow - 36.0f, canvas_h};
-        ui::fill_rect(ui, canvas, ui.palette.window_bg);
-        ui::stroke_rect(ui, canvas, ui.palette.panel_border);
-
-        // Click on a slot (checked against the previous frame's rects).
-        if (ui.input.released &&
-            canvas.x <= ui.input.mouse_x && ui.input.mouse_x <= canvas.x + canvas.w &&
-            canvas.y <= ui.input.mouse_y && ui.input.mouse_y <= canvas.y + canvas.h) {
+        tx = ox + 18;
+        if (button(ui, "f_delete", {tx, ty, 154, 28}, tr("Удалить элемент", "Delete element")))
+            formula_delete_element();
+        if (button(ui, "f_minus", {tx + 164, ty, 32, 28}, "−"))
+            formula_size = std::max(14.f, formula_size - 2);
+        if (button(ui, "f_reset", {tx + 200, ty, 66, 28},
+                   (std::to_string(int(formula_size)) + " px").c_str()))
+            formula_size = 26;
+        if (button(ui, "f_plus", {tx + 270, ty, 32, 28}, "+"))
+            formula_size = std::min(48.f, formula_size + 2);
+        ty += 36;
+        const Rect canvas{18, ty, ow - 36, height - ty - 122};
+        if (ui.input.released && contains(canvas, ui.input.mouse_x, ui.input.mouse_y)) {
             for (const auto& slot : formula_slots) {
-                if (slot.rect.x <= ui.input.mouse_x && ui.input.mouse_x <= slot.rect.x + slot.rect.w &&
-                    slot.rect.y <= ui.input.mouse_y && ui.input.mouse_y <= slot.rect.y + slot.rect.h) {
-                    formula_path = slot.path;
-                    const md::MathNode* leaf = md::node_at_path(formula_edit, formula_path);
-                    formula_off = leaf && leaf->type == md::MathNode::Text
-                                      ? static_cast<int>(leaf->text.size()) : 0;
-                    break;
-                }
+                if (!contains(slot.rect, ui.input.mouse_x, ui.input.mouse_y)) continue;
+                formula_path = slot.path;
+                field_anchor = -1;
+                auto* t = field_text();
+                auto* font = fontbook.get(md::Family::Sans, false, false, slot.size);
+                formula_off = t ? text_hit(font, *t, ui.input.mouse_x - slot.rect.x) : 0;
+                break;
             }
         }
-
-        // render the tree; collect clickable slots
+        auto size =
+            md::mathdraw::render(nullptr, fontbook, formula_edit, 0, 0, formula_size, nullptr, nullptr);
+        begin_preview(canvas, size.w, size.h);
         formula_slots.clear();
         md::mathdraw::render(&ui, fontbook, formula_edit,
-                         canvas.x + 14.0f, canvas.y + 10.0f, 20.0f,
-                         &formula_path, &formula_slots);
-        ui::draw_text(ui, fonts.regular,
-                  tr("Клик по полю — выбор, Tab — следующее, Delete — удалить элемент, Esc — закрыть",
-                     "Click slot to select, Tab — next, Delete — remove element, Esc — close"),
-                  canvas.x + 4.0f, canvas.y + canvas_h - 17.0f, ui.palette.text_dim);
-
-        // --- apply / delete / cancel ---
-        const float by = oy + oh - 40.0f;
-        if (button(ui, "f_apply", {ox + 18.0f, by, 130.0f, 30.0f},
-                   formula_block >= 0 ? tr("Сохранить", "Save") : tr("Вставить", "Insert"))) {
-            formula_apply();
+                             canvas.x + std::max(14.f, (canvas.w - size.w) / 2) - preview_x,
+                             canvas.y + std::max(12.f, (canvas.h - size.h) / 2) - preview_y, formula_size,
+                             &formula_path, &formula_slots);
+        for (const auto& slot : formula_slots) {
+            if (slot.path != formula_path) continue;
+            auto* font = fontbook.get(md::Family::Sans, false, false, slot.size);
+            auto* t = field_text();
+            const auto x = slot.rect.x + (t ? text_width(font, t->substr(0, formula_off)) : 0);
+            const Rect caret{x, slot.rect.y, 1.5f, slot.rect.h};
+            fill_rect(ui, caret, ui.palette.accent);
+            reveal_slot(canvas, caret);
         }
-        if (button(ui, "f_delete", {ox + 156.0f, by, 150.0f, 30.0f}, tr("Удалить элемент", "Delete Element"))) {
-            formula_delete_element();
-        }
-        if (button(ui, "f_cancel", {ox + 314.0f, by, 110.0f, 30.0f}, tr("Отмена", "Cancel"))) {
-            formula_editor_open = false;
-            status = tr("Редактор формул закрыт", "Formula editor closed");
-        }
-        if (button(ui, "f_inline", {ox + 434.0f, by, 150.0f, 30.0f}, tr("В строку", "Inline"))) {
-            formula_insert_inline();
-        }
+        SDL_SetRenderClipRect(renderer, nullptr);
     }
 
     // ---------- chart editor ----------
 
     std::string* chart_sel_text() {
-        if (chart_sel < 0) return nullptr;
+        if (chart_sel < 0) return &chart_edit.title;
         if (chart_sel_value) {
             return chart_sel < static_cast<int>(chart_edit.values.size())
                 ? &chart_edit.values[static_cast<size_t>(chart_sel)]
@@ -3013,6 +3397,7 @@ void handle_key(const SDL_KeyboardEvent& key) {
     }
 
     void chart_select(int index, bool value) {
+        field_anchor = -1;
         chart_sel = index;
         chart_sel_value = value;
         std::string* t = chart_sel_text();
@@ -3022,10 +3407,12 @@ void handle_key(const SDL_KeyboardEvent& key) {
     void chart_open_new() {
         formula_editor_open = false;
         diag_editor_open = false;
+        begin_draft();
         chart_editor_open = true;
         chart_block = -1;
         chart_edit = md::chart_new();
         chart_select(0, false);
+        draft_original = *this;
         status = tr("Редактор графика: выберите ячейку и вводите текст",
                     "Chart Editor: select a cell and type text");
     }
@@ -3047,11 +3434,13 @@ void handle_key(const SDL_KeyboardEvent& key) {
         }
         formula_editor_open = false;
         diag_editor_open = false;
+        begin_draft();
         chart_editor_open = true;
         chart_block = block_index;
         chart_edit = std::move(model);
         if (chart_edit.labels.empty()) chart_edit = md::chart_new();
         chart_select(0, false);
+        draft_original = *this;
         status = tr("Редактор графика: клик по элементу — выбор, ввод — текст",
                     "Chart Editor: click element to select, type to edit");
         return true;
@@ -3061,7 +3450,7 @@ void handle_key(const SDL_KeyboardEvent& key) {
 
     void chart_add_row() {
         if (chart_edit.labels.size() >= kMaxChartRows) {
-            status = tr("Достигнуто максимальное число рядов (12)",
+            draft_warning = tr("Достигнуто максимальное число рядов (12)",
                         "Maximum number of rows reached (12)");
             return;
         }
@@ -3107,44 +3496,21 @@ void handle_key(const SDL_KeyboardEvent& key) {
         chart_off += static_cast<int>(std::string(sym).size());
     }
 
-    void chart_backspace() {
-        std::string* t = chart_sel_text();
-        if (t == nullptr) {
-            chart_delete_row();
-            return;
-        }
-        if (t->empty()) {
-            chart_delete_row();
-            return;
-        }
-        if (chart_off <= 0) {
-            chart_delete_row();
-            return;
-        }
-        size_t p = static_cast<size_t>(chart_off);
-        --p;
-        while (p > 0 && (static_cast<unsigned char>((*t)[p]) & 0xC0) == 0x80) --p;
-        t->erase(p, static_cast<size_t>(chart_off) - p);
-        chart_off = static_cast<int>(p);
-    }
-
-    void chart_move_slot(int dir) {
-        if (chart_slots.empty()) return;
-        int cur = 0;
-        for (size_t i = 0; i < chart_slots.size(); ++i) {
-            if (chart_slots[i].index == chart_sel && chart_slots[i].value == chart_sel_value) {
-                cur = static_cast<int>(i);
-                break;
-            }
-        }
-        int next = cur + dir;
-        if (next < 0) next = static_cast<int>(chart_slots.size()) - 1;
-        if (next >= static_cast<int>(chart_slots.size())) next = 0;
-        const md::chartdraw::Slot& s = chart_slots[static_cast<size_t>(next)];
-        chart_select(s.index, s.value);
-    }
-
     void chart_apply() {
+        if (chart_block >= 0 && same_content(draft_original)) {
+            chart_editor_open = false;
+            status = tr("Без изменений", "No changes");
+            return;
+        }
+        for (int i = 0; i < int(chart_edit.values.size()); ++i) {
+            if (md::valid_chart_value(chart_edit.values[i],chart_edit.kind)) continue;
+            chart_select(i,true);
+            field_anchor = 0;
+            draft_warning = chart_edit.kind == md::ChartKind::Pie
+                ? tr("Введите неотрицательное число", "Enter a nonnegative number")
+                : tr("Проверьте число", "Check the number");
+            return;
+        }
         const std::string code = md::chart_to_mermaid(chart_edit);
         if (chart_block >= 0 && chart_block < static_cast<int>(doc.blocks.size())) {
             md::Block& b = doc.blocks[static_cast<size_t>(chart_block)];
@@ -3165,27 +3531,17 @@ void handle_key(const SDL_KeyboardEvent& key) {
             history.commit(doc, editor.caret(), editor.anchor(), md::EditKind::Other);
             status = tr("График вставлен", "Chart inserted");
         }
-        doc_dirty = true;
-        modified = true;
+        mark_edited();
+        reveal_caret = true;
         chart_editor_open = false;
     }
 
     void draw_chart_editor() {
         if (!chart_editor_open) return;
         using namespace ui;
-        const float w = static_cast<float>(width);
-        const float h = static_cast<float>(height);
-        const float ow = w - 40.0f;
-        const float oh = std::min(470.0f, h - toolbar_h - 40.0f);
-        const float ox = 20.0f;
-        const float oy = toolbar_h + 20.0f;
-        ui::fill_rounded_rect(ui, {ox, oy, ow, oh}, 10.0f, ui.palette.panel_bg);
-        ui::stroke_rect(ui, {ox, oy, ow, oh}, ui.palette.panel_border);
-        ui::draw_text(ui, fonts.bold,
-                  chart_block >= 0 ? tr("Редактор графика", "Edit Chart")
-                                   : tr("Новый график", "New Chart"),
-                  ox + 16.0f, oy + 10.0f, ui.palette.text);
-
+        const float ow = static_cast<float>(width);
+        const float ox = 0;
+        const float oy = kTitleH - 32;
         const bool pie = chart_edit.kind == md::ChartKind::Pie;
 
         float tx = ox + 18.0f;
@@ -3220,50 +3576,37 @@ void handle_key(const SDL_KeyboardEvent& key) {
         ty += 34.0f;
 
         tx = ox + 18.0f;
-        row_button("ch_add", tr("Добавить ряд", "Add Row"), true, [&]() { chart_add_row(); });
-        row_button("ch_del", tr("Удалить ряд", "Delete Row"), true, [&]() { chart_delete_row(); });
-        ty += 34.0f;
-
-        // --- chart canvas (clipped so long labels/legends never bleed over buttons) ---
-        const float canvas_h = std::max(80.0f, oh - (ty - oy) - 56.0f);
-        const Rect canvas{ox + 18.0f, ty, ow - 36.0f, canvas_h};
-        ui::fill_rect(ui, canvas, ui.palette.window_bg);
-        ui::stroke_rect(ui, canvas, ui.palette.panel_border);
-
+        const int n = static_cast<int>(chart_edit.labels.size());
+        const bool row = chart_sel >= 0;
+        const bool room = n < int(kMaxChartRows);
+        row_toggle("ch_title", tr("Заголовок", "Title"), !row, true, [&]() { chart_select(-1, false); });
+        row_button("ch_add", tr("+ Ряд", "+ Row"), room, [&]() { chart_add_row(); });
+        row_button("ch_copy", tr("Копия", "Copy"), room && row, [&]() { chart_shift(1, true); });
+        row_button("ch_up", "↑", chart_sel > 0, [&]() { chart_shift(-1, false); });
+        row_button("ch_down", "↓", row && chart_sel + 1 < n, [&]() { chart_shift(1, false); });
+        row_button("ch_del", tr("Удалить", "Delete"), row, [&]() { chart_delete_row(); });
+        ty += 40;
+        const float grid_w = std::clamp(ow * .29f, 210.f, 320.f);
+        chart_grid({18, ty, grid_w, height - ty - 122});
+        const Rect canvas{32 + grid_w, ty, ow - grid_w - 50, height - ty - 122};
         if (ui.input.released && contains(canvas, ui.input.mouse_x, ui.input.mouse_y)) {
             for (const auto& slot : chart_slots) {
-                if (contains(slot.rect, ui.input.mouse_x, ui.input.mouse_y)) {
+                if (slot.index >= 0 && slot.index < n &&
+                    contains(slot.rect, ui.input.mouse_x, ui.input.mouse_y)) {
                     chart_select(slot.index, slot.value);
+                    field_anchor = 0;
                     break;
                 }
             }
         }
-
-        const SDL_Rect clip_rect{static_cast<int>(canvas.x + 1), static_cast<int>(canvas.y + 1),
-                                 static_cast<int>(canvas.w - 2), static_cast<int>(canvas.h - 20)};
-        SDL_SetRenderClipRect(ui.renderer, &clip_rect);
-        chart_slots.clear();
-        md::chartdraw::Selection sel;
-        sel.index = chart_sel;
-        sel.value = chart_sel_value;
-        md::chartdraw::render(&ui, fontbook, chart_edit,
-                              canvas.x + 14.0f, canvas.y + 6.0f, canvas.w - 28.0f,
+        const float max_w = canvas.w - 28;
+        const auto size = md::chartdraw::render(nullptr, fontbook, chart_edit, 0, 0, max_w, nullptr, nullptr);
+        begin_preview(canvas, size.w, size.h);
+        md::chartdraw::Selection sel{chart_sel, chart_sel_value};
+        md::chartdraw::render(&ui, fontbook, chart_edit, canvas.x + 14,
+                              canvas.y + std::max(12.f, (canvas.h - size.h) / 2) - preview_y, max_w,
                               chart_sel >= 0 ? &sel : nullptr, &chart_slots);
-        SDL_SetRenderClipRect(ui.renderer, nullptr);
-        ui::draw_text(ui, fonts.regular,
-                  tr("Клик по категории/значению — выбор, ввод — текст, Tab — следующий, Delete — удалить/очистить ряд, Esc — закрыть",
-                     "Click category/value to select, type to edit, Tab — next, Delete — remove/clear row, Esc — close"),
-                  canvas.x + 4.0f, canvas.y + canvas_h - 17.0f, ui.palette.text_dim);
-
-        const float by = oy + oh - 40.0f;
-        if (button(ui, "ch_apply", {ox + 18.0f, by, 130.0f, 30.0f},
-                   chart_block >= 0 ? tr("Сохранить", "Save") : tr("Вставить", "Insert"))) {
-            chart_apply();
-        }
-        if (button(ui, "ch_cancel", {ox + 156.0f, by, 110.0f, 30.0f}, tr("Отмена", "Cancel"))) {
-            chart_editor_open = false;
-            status = tr("Редактор графика закрыт", "Chart editor closed");
-        }
+        SDL_SetRenderClipRect(renderer, nullptr);
     }
 
     // ---------- diagram editor ----------
@@ -3281,7 +3624,233 @@ void handle_key(const SDL_KeyboardEvent& key) {
             : nullptr;
     }
 
+    // All constructors share the same field, independent draft history and
+    // clipped preview. The document underneath never receives modal clicks.
+    static int text_hit(TTF_Font* font, const std::string& t, float x) {
+        // Locate a UTF-8 boundary without measuring every prefix of a long label.
+        int left = 0, right = static_cast<int>(t.size());
+        while (left < right) {
+            const int pos = md::prev_char(t, left + (right-left)/2 + 1);
+            const int next = md::next_char(t, pos);
+            const float edge = ui::text_width(font, t.substr(0, pos));
+            const float after = ui::text_width(font, t.substr(0, next));
+            if (x < (edge+after)/2) right = pos;
+            else left = next;
+        }
+        return left;
+    }
 
+    void draft_field(ui::Rect r) {
+        using namespace ui;
+        const char* label = formula_editor_open ? tr("Поле", "Field")
+                            : diag_editor_open  ? (diag_sel_edge ? tr("Связь", "Edge") : tr("Узел", "Node"))
+                            : chart_sel < 0     ? tr("Заголовок", "Title")
+                            : chart_sel_value   ? tr("Значение", "Value")
+                                                : tr("Категория", "Category");
+        draw_text(ui, fonts.bold, label, r.x, r.y + 6, ui.palette.text);
+        r.x += 102;
+        r.w -= 102;
+        fill_rounded_rect(ui, r, 5, ui.palette.window_bg);
+        fill_rect(ui, {r.x + 3, r.y + r.h - 2, r.w - 6, 2}, ui.palette.accent);
+        const auto* t = field_text();
+        const std::string empty;
+        const auto& text = t ? *t : empty;
+        int& off = field_offset();
+        auto prefix = [&](int pos) { return text_width(fonts.regular, text.substr(0, pos)); };
+        const float x = r.x + 9 - std::max(0.f, prefix(off) - r.w + 20);
+        const float y = r.y + (r.h - text_height(fonts.regular)) / 2;
+        if (ui.input.pressed && contains(r, ui.input.mouse_x, ui.input.mouse_y)) {
+            if (field_double_click) {
+                field_anchor = 0;
+                off = int(text.size());
+            } else {
+                field_drag = true;
+                field_anchor = text_hit(fonts.regular, text, ui.input.mouse_x - x);
+            }
+        }
+        if (field_drag) {
+            off = text_hit(fonts.regular, text, ui.input.mouse_x - x);
+            if (!ui.input.down) {
+                field_drag = false;
+                if (field_anchor == off) field_anchor = -1;
+            }
+        }
+        const SDL_Rect clip{int(r.x + 5), int(r.y), int(r.w - 10), int(r.h)};
+        SDL_SetRenderClipRect(renderer, &clip);
+        auto [a, b] = field_range(off);
+        if (a != b)
+            fill_rect(ui, {x + prefix(a), y, prefix(b) - prefix(a), text_height(fonts.regular)},
+                      ui.palette.button_active);
+        if (text.empty())
+            draw_text(ui, fonts.regular, tr("Введите текст", "Start typing"), x + 4, y, ui.palette.text_dim);
+        else
+            draw_text(ui, fonts.regular, text, x, y, ui.palette.text);
+        fill_rect(ui, {x + prefix(off), y, 1.5f, text_height(fonts.regular)}, ui.palette.accent);
+        SDL_SetRenderClipRect(renderer, nullptr);
+    }
+
+    void draw_draft() {
+        using namespace ui;
+        const float w = static_cast<float>(width), h = static_cast<float>(height);
+        const char* name = formula_editor_open ? tr("Формула", "Formula")
+                           : diag_editor_open  ? tr("Диаграмма", "Diagram")
+                                               : tr("График", "Chart");
+        draw_text(ui, fonts.bold, name, 18, 12, ui.palette.text);
+        draw_text(ui, fonts.regular, fit_text(fonts.regular, document_name(), w - 300), 150, 12,
+                  ui.palette.text_dim);
+        for (int i = 0; i < 3; ++i) caption_rects[i] = {w - (3 - i) * 46.f, 0, 46, kTitleH};
+        draw_caption();
+        fill_rect(ui, {0, kTitleH, w, h - kTitleH}, ui.palette.panel_bg);
+
+        const auto input = ui.input;
+        const auto active = ui.active_id;
+        const bool confirming = discard_pending;
+        if (discard_pending) {
+            field_drag = false;
+            ui.input = {};
+            ui.open_popup.clear();
+        }
+        const bool released = ui.input.released;
+        md::VisualDraft before;
+        if (released) {
+            before = *this;
+            draft_warning.clear();
+        }
+        if (formula_editor_open)
+            draw_formula_editor();
+        else if (diag_editor_open)
+            draw_diag_editor();
+        else
+            draw_chart_editor();
+        follow_slot = false;
+        draft_field({18, h - 112, w - 36, 34});
+        const float y = h - 66;
+        const bool editing = (formula_editor_open ? formula_block
+                              : diag_editor_open  ? diag_block
+                                                  : chart_block) >= 0;
+        const bool undo =
+            button(ui, "draft_undo", {18, y, 86, 30}, tr("Назад", "Undo"), !draft_history.undo.empty());
+        const bool redo =
+            button(ui, "draft_redo", {110, y, 86, 30}, tr("Вперёд", "Redo"), !draft_history.redo.empty());
+        if (formula_editor_open && !editing &&
+            button(ui, "f_inline", {204, y, 100, 30}, tr("В строку", "Inline"),
+                   editor.caret_block().type != md::BlockType::CodeBlock &&
+                       editor.caret_block().type != md::BlockType::Rule)) {
+            formula_insert_inline();
+            if (formula_editor_open) draft_warning = status;
+        }
+        if (button(ui, "draft_cancel", {w - 236, y, 92, 30}, tr("Отмена", "Cancel"))) cancel_draft();
+        if (toggle_button(ui, "draft_apply", {w - 136, y, 118, 30},
+                          editing ? tr("Сохранить", "Save") : tr("Вставить", "Insert"), true)) {
+            if (formula_editor_open)
+                formula_apply();
+            else if (diag_editor_open)
+                diag_apply();
+            else
+                chart_apply();
+        }
+        if (undo || redo) {
+            draft_history.step(*this, redo);
+            follow_slot = true;
+        } else if (released && visual_open()) {
+            draft_history.record(std::move(before), *this);
+            follow_slot = true;
+        }
+        const char* hint =
+            formula_editor_open ? tr("Tab — поля    Ctrl+/ — дробь    Ctrl+R — корень    Ctrl+Del — убрать "
+                                     "элемент    Enter — применить",
+                                     "Tab — fields    Ctrl+/ — fraction    Ctrl+R — root    Ctrl+Del — "
+                                     "remove element    Enter — apply")
+            : diag_editor_open
+                ? tr("Ctrl+клик — соединить узлы    Tab — элементы    Ins — следующий узел    Ctrl+Del — "
+                     "удалить    Enter — применить",
+                     "Ctrl+click — connect nodes    Tab — elements    Ins — next node    Ctrl+Del — remove   "
+                     " Enter — apply")
+                : tr("Tab — ячейки    Ins — новый ряд    Ctrl+D — копия    Alt+↑/↓ — переместить    Enter — "
+                     "применить",
+                     "Tab — cells    Ins — new row    Ctrl+D — duplicate    Alt+↑/↓ — move    Enter — apply");
+        if (w < 820) {
+            hint = formula_editor_open
+                       ? tr("Tab — поля    Ctrl+/ — дробь    Ctrl+R — корень    Enter — применить",
+                            "Tab — fields    Ctrl+/ — fraction    Ctrl+R — root    Enter — apply")
+                   : diag_editor_open ? tr("Ctrl+клик — соединить    Ins — шаг    Enter — применить",
+                                           "Ctrl+click — connect    Ins — next node    Enter — apply")
+                                      : tr("Ins — ряд    Ctrl+D — копия    Alt+↑/↓ — переместить",
+                                           "Ins — row    Ctrl+D — copy    Alt+↑/↓ — move");
+        }
+        if (draft_warning.empty())
+            draw_text(ui, fonts.regular, fit_text(fonts.regular, hint, w - 36), 18, h - 28,
+                      ui.palette.text_dim);
+        else
+            draw_text(ui, fonts.bold, fit_text(fonts.bold, draft_warning, w - 36), 18, h - 28,
+                      ui.palette.accent);
+        ui.input = input;
+        if (confirming) ui.active_id = active;
+        if (discard_pending) {
+            fill_rect(ui, {0, h - 76, w, 76}, ui.palette.window_bg);
+            draw_text(ui, fonts.bold, tr("Отменить правки объекта?", "Discard changes?"), 16, h - 49,
+                      ui.palette.text);
+            if (button(ui, "resume", {w - 292, h - 56, 134, 34}, tr("Продолжить", "Keep editing")))
+                discard_pending = false;
+            if (button(ui, "discard", {w - 150, h - 56, 134, 34}, tr("Сбросить", "Discard"))) cancel_draft();
+        }
+    }
+
+    void begin_preview(ui::Rect r, float content_w, float content_h) {
+        ui::fill_rect(ui, r, ui.palette.window_bg);
+        ui::stroke_rect(ui, r, ui.palette.panel_border);
+        preview_x = std::clamp(preview_x, 0.f, std::max(0.f, content_w + 28 - r.w));
+        preview_y = std::clamp(preview_y, 0.f, std::max(0.f, content_h + 24 - r.h));
+        if (content_h + 24 > r.h) {
+            const float scale = r.h / (content_h + 24);
+            ui::fill_rect(ui, {r.x + r.w - 5, r.y + preview_y * scale, 4, r.h * scale}, ui.palette.text_dim);
+        }
+        const SDL_Rect clip{int(r.x + 1), int(r.y + 1), int(r.w - 2), int(r.h - 2)};
+        SDL_SetRenderClipRect(renderer, &clip);
+    }
+
+    void reveal_slot(ui::Rect r, ui::Rect slot) {
+        if (!follow_slot) return;
+        if (slot.x < r.x + 6)
+            preview_x += slot.x - r.x - 10;
+        else if (slot.x + slot.w > r.x + r.w - 6)
+            preview_x += slot.x + slot.w - r.x - r.w + 10;
+        if (slot.y < r.y + 6)
+            preview_y += slot.y - r.y - 10;
+        else if (slot.y + slot.h > r.y + r.h - 6)
+            preview_y += slot.y + slot.h - r.y - r.h + 10;
+    }
+
+    void chart_grid(ui::Rect r) {
+        using namespace ui;
+        grid_rect = r;
+        const float col = r.w * .6f;
+        const int rows = static_cast<int>(chart_edit.labels.size());
+        const int visible = std::max(1, int((r.h - 29) / 30));
+        if (follow_slot && chart_sel >= 0)
+            chart_first = std::clamp(chart_first, chart_sel - visible + 1, chart_sel);
+        chart_first = std::clamp(chart_first, 0, std::max(0, rows - visible));
+        draw_text(ui, fonts.bold, tr("Категория", "Category"), r.x + 6, r.y + 2, ui.palette.text_dim);
+        draw_text(ui, fonts.bold, tr("Число", "Value"), r.x + col + 6, r.y + 2, ui.palette.text_dim);
+        for (int i = chart_first; i < std::min(rows, chart_first + visible); ++i) {
+            for (bool val : {false, true}) {
+                const Rect cell{r.x + (val ? col : 0), r.y + 28 + (i - chart_first) * 30.f,
+                                (val ? r.w - col : col) - 3, 28};
+                const auto& t = val ? chart_edit.values[i] : chart_edit.labels[i];
+                const auto id = std::string(val ? "value_" : "label_") + std::to_string(i);
+                const auto shown = fit_text(fonts.regular, t.empty() ? "…" : t, cell.w - 10);
+                if (toggle_button(ui, id.c_str(), cell, shown.c_str(),
+                                  chart_sel == i && chart_sel_value == val)) {
+                    chart_select(i, val);
+                    field_anchor = 0;
+                }
+            }
+        }
+        if (rows > visible) {
+            const float unit = (r.h - 28) / rows;
+            fill_rect(ui, {r.x + r.w, r.y + 28 + unit * chart_first, 3, unit * visible}, ui.palette.text_dim);
+        }
+    }
 
     void frame() {
         update_link_cursor();
@@ -3296,13 +3865,13 @@ void handle_key(const SDL_KeyboardEvent& key) {
         SDL_RenderClear(renderer);
 
         ui::begin_frame(ui);
-        draw_toolbar();
-        draw_workspace();
-        draw_statusbar();
-        draw_formula_editor();
-        draw_link_dialog();
-        draw_diag_editor();
-        draw_chart_editor();
+        if (!visual_open()) {
+            draw_toolbar();
+            draw_workspace();
+            draw_statusbar();
+            draw_link_dialog();
+        }
+        if (visual_open()) draw_draft();
         auto wrap_lines = [&](TTF_Font* fnt, const std::string& s, float maxw) {
             std::vector<std::string> out;
             std::string cur;
@@ -3464,12 +4033,12 @@ void handle_key(const SDL_KeyboardEvent& key) {
                  "The Formula, Diagram and Chart buttons insert visual blocks, Templates ↓ gives ready examples. Click a block to open its editor."},
                 {"Таблицы и списки",
                  "Tables & Lists",
-                 "Таблица вставляется кнопкой «Таблица» (диалект GFM). В таблице меню «Таблица ↓» управляет строками, столбцами и выравниванием.",
-                 "The Table button inserts a table (GFM dialect). Inside a table, the Table ↓ menu manages rows, columns and alignment."},
+                 "В GFM кнопка «Таблица» управляет таблицами. Задачи создаются через «Список» или Ctrl+Shift+X. Отметьте задачу кликом или Ctrl+Enter.",
+                 "Use Table for GFM tables. Create tasks with List or Ctrl+Shift+X. Click a checkbox or press Ctrl+Enter to toggle it."},
                 {"Поиск, оглавление и масштаб",
                  "Find, Outline & Zoom",
-                 "Поиск и замена: Ctrl+F и Ctrl+H. Оглавление: Ctrl+Shift+T. Масштаб документа: Ctrl и колесо мыши, от 50% до 200%.",
-                 "Find and replace: Ctrl+F and Ctrl+H. Outline: Ctrl+Shift+T. Document zoom: Ctrl and the mouse wheel, from 50% to 200%."},
+                 "Ctrl+F и Ctrl+H открывают поиск и замену. F3 переходит к совпадению. Ctrl+Shift+T открывает оглавление. Масштаб меняется через Ctrl и колесо, Ctrl+0 сбрасывает его.",
+                 "Find with Ctrl+F, replace with Ctrl+H and jump to the next match with F3. Ctrl+Shift+T opens the outline. Zoom with Ctrl and the mouse wheel. Ctrl+0 resets zoom."},
                 {"Файлы и экспорт",
                  "Files & Export",
                  "Автосохранение с восстановлением, недавние файлы в меню «Файл». Экспорт в DOCX, PDF, HTML, ODT и EPUB: «Файл» → «Экспорт ›» (нужен Pandoc).",
@@ -3522,10 +4091,35 @@ void handle_key(const SDL_KeyboardEvent& key) {
         ui.input.released = false;
     }
 
-    
-
 
     bool handle_event(const SDL_Event& e) {
+        if (visual_open()) {
+            if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_TEXT_INPUT) {
+                handle_draft_input(e);
+                return true;
+            }
+            if (e.type == SDL_EVENT_DROP_BEGIN || e.type == SDL_EVENT_DROP_COMPLETE ||
+                e.type == SDL_EVENT_DROP_FILE)
+                return true;
+            if (e.type == SDL_EVENT_QUIT && !same_content(draft_original)) {
+                discard_pending = true;
+                return true;
+            }
+            if (e.type == SDL_EVENT_MOUSE_WHEEL) {
+                float dy = e.wheel.y;
+                if (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) dy = -dy;
+                follow_slot = false;
+                if (chart_editor_open && ui::contains(grid_rect, e.wheel.mouse_x, e.wheel.mouse_y))
+                    chart_first += dy < 0 ? 1 : -1;
+                else if (formula_editor_open && (SDL_GetModState() & SDL_KMOD_CTRL))
+                    formula_size = std::clamp(formula_size + dy * 2, 14.f, 48.f);
+                else if (SDL_GetModState() & SDL_KMOD_SHIFT)
+                    preview_x -= dy * 36;
+                else
+                    preview_y -= dy * 36;
+                return true;
+            }
+        }
         switch (e.type) {
             case SDL_EVENT_QUIT:
                 return !confirm_discard();
@@ -3553,6 +4147,10 @@ void handle_key(const SDL_KeyboardEvent& key) {
                     ui.input.mouse_y = e.button.y;
                     ui.input.down = true;
                     ui.input.pressed = true;
+                    if (visual_open()) {
+                        field_double_click = e.button.clicks >= 2;
+                        break;
+                    }
                     if (link_open) {
                         if (ui::contains(link_text_box, e.button.x, e.button.y)) link_field = 0;
                         else if (ui::contains(link_href_box, e.button.x, e.button.y)) link_field = 1;
@@ -3570,7 +4168,8 @@ void handle_key(const SDL_KeyboardEvent& key) {
                         find_click(e.button.x, e.button.y);
                     }
                     if (outline_open && !welcome_open && !pandoc_help_open
-                        && outline_click(e.button.x, e.button.y)) {
+                        && !formula_editor_open && !diag_editor_open && !chart_editor_open
+                        && !ui::pointer_over_popup(ui) && outline_click(e.button.x, e.button.y)) {
                         break;
                     }
                     if (welcome_open) {
@@ -3625,6 +4224,16 @@ void handle_key(const SDL_KeyboardEvent& key) {
                             const auto& box = layout.boxes[i];
                             if (cy >= box.y && cy <= box.y + box.h) {
                                 hit = static_cast<int>(i);
+                                break;
+                            }
+                        }
+                        if (hit >= 0 && doc.blocks[hit].task != md::Task::None) {
+                            const auto& box = layout.boxes[hit];
+                            const ui::Rect r{box.task_x, box.task_y, box.task_size, box.task_size};
+                            if (ui::contains(r, e.button.x - doc_viewport.x, cy)) {
+                                auto& state = doc.blocks[hit].task;
+                                state = state == md::Task::Done ? md::Task::Open : md::Task::Done;
+                                find_focus = false;
                                 break;
                             }
                         }
@@ -3692,7 +4301,7 @@ void handle_key(const SDL_KeyboardEvent& key) {
                             dragging = true;
                         }
                     }
-                } else if (e.button.button == SDL_BUTTON_RIGHT) {
+                } else if (!visual_open() && e.button.button == SDL_BUTTON_RIGHT) {
                     if (ui::contains(doc_viewport, e.button.x, e.button.y)
                         && !ui::pointer_over_popup(ui)) {
                         const float dx = e.button.x;
@@ -3817,19 +4426,8 @@ void handle_key(const SDL_KeyboardEvent& key) {
                 if (welcome_open || pandoc_help_open) {
                     break;
                 }
-                if (formula_editor_open) {
-                    formula_insert_symbol(e.text.text);
-                    break;
-                }
-                if (diag_editor_open) {
-                    diag_insert_text(e.text.text);
-                    break;
-                }
-                if (chart_editor_open) {
-                    chart_insert_text(e.text.text);
-                    break;
-                }
                 editor.insert_text(e.text.text);
+                if (gfm()) editor.recognize_task();
                 mark_edited();
                 ensure_caret_visible();
                 break;
@@ -3855,21 +4453,6 @@ void handle_key(const SDL_KeyboardEvent& key) {
                         pandoc_help_open = false;
                         break;
                     }
-                    if (formula_editor_open) {
-                        formula_editor_open = false;
-                        status = tr("Редактор формул закрыт", "Formula editor closed");
-                        break;
-                    }
-                    if (diag_editor_open) {
-                        diag_editor_open = false;
-                        status = tr("Редактор диаграмм закрыт", "Diagram editor closed");
-                        break;
-                    }
-                    if (chart_editor_open) {
-                        chart_editor_open = false;
-                        status = tr("Редактор графика закрыт", "Chart editor closed");
-                        break;
-                    }
                     ui.open_popup.clear();
                     break;
                 }
@@ -3884,156 +4467,16 @@ void handle_key(const SDL_KeyboardEvent& key) {
                     }
                     break;
                 }
-                if (formula_editor_open) {
-                    const bool shift = (e.key.mod & SDL_KMOD_SHIFT) != 0;
-                    switch (e.key.key) {
-                        case SDLK_BACKSPACE: formula_backspace(); break;
-                        case SDLK_DELETE: formula_delete_element(); break;
-                        case SDLK_TAB: formula_move_slot(shift ? -1 : 1); break;
-                        case SDLK_LEFT:
-                            if (formula_off > 0) {
-                                const md::MathNode* leaf =
-                                    md::node_at_path(formula_edit, formula_path);
-                                if (leaf && leaf->type == md::MathNode::Text) {
-                                    size_t p = static_cast<size_t>(formula_off);
-                                    --p;
-                                    while (p > 0 && (static_cast<unsigned char>(leaf->text[p]) & 0xC0) == 0x80) --p;
-                                    formula_off = static_cast<int>(p);
-                                }
-                            } else {
-                                formula_move_slot(-1);
-                            }
-                            break;
-                        case SDLK_RIGHT: {
-                            const md::MathNode* leaf =
-                                md::node_at_path(formula_edit, formula_path);
-                            if (leaf && leaf->type == md::MathNode::Text
-                                && formula_off < static_cast<int>(leaf->text.size())) {
-                                size_t p = static_cast<size_t>(formula_off) + 1;
-                                while (p < leaf->text.size()
-                                       && (static_cast<unsigned char>(leaf->text[p]) & 0xC0) == 0x80) ++p;
-                                formula_off = static_cast<int>(p);
-                            } else {
-                                formula_move_slot(1);
-                            }
-                            break;
-                        }
-                        case SDLK_RETURN:
-                        case SDLK_KP_ENTER:
-                            formula_apply();
-                            break;
-                        default: break;
-                    }
-                    break;
-                }
-                if (diag_editor_open) {
-                    const bool shift = (e.key.mod & SDL_KMOD_SHIFT) != 0;
-                    switch (e.key.key) {
-                        case SDLK_BACKSPACE: diag_backspace(); break;
-                        case SDLK_DELETE: diag_delete_element(); break;
-                        case SDLK_TAB: diag_move_slot(shift ? -1 : 1); break;
-                        case SDLK_LEFT:
-                            if (diag_off > 0) {
-                                std::string* t = diag_sel_text();
-                                if (t != nullptr) {
-                                    size_t p = static_cast<size_t>(diag_off);
-                                    --p;
-                                    while (p > 0
-                                           && (static_cast<unsigned char>((*t)[p]) & 0xC0) == 0x80) {
-                                        --p;
-                                    }
-                                    diag_off = static_cast<int>(p);
-                                }
-                            } else {
-                                diag_move_slot(-1);
-                            }
-                            break;
-                        case SDLK_RIGHT: {
-                            std::string* t = diag_sel_text();
-                            if (t != nullptr && diag_off < static_cast<int>(t->size())) {
-                                size_t p = static_cast<size_t>(diag_off) + 1;
-                                while (p < t->size()
-                                       && (static_cast<unsigned char>((*t)[p]) & 0xC0) == 0x80) {
-                                    ++p;
-                                }
-                                diag_off = static_cast<int>(p);
-                            } else {
-                                diag_move_slot(1);
-                            }
-                            break;
-                        }
-                        case SDLK_RETURN:
-                        case SDLK_KP_ENTER:
-                            diag_apply();
-                            break;
-                        default: break;
-                    }
-                    break;
-                }
-                if (chart_editor_open) {
-                    const bool shift = (e.key.mod & SDL_KMOD_SHIFT) != 0;
-                    switch (e.key.key) {
-                        case SDLK_BACKSPACE: chart_backspace(); break;
-                        case SDLK_DELETE:
-                            {
-                                std::string* t = chart_sel_text();
-                                if (t != nullptr && !t->empty() && chart_off < static_cast<int>(t->size())) {
-                                    size_t p = static_cast<size_t>(chart_off);
-                                    while (p < t->size() && (static_cast<unsigned char>((*t)[p]) & 0xC0) == 0x80) ++p;
-                                    size_t q = p + 1;
-                                    while (q < t->size() && (static_cast<unsigned char>((*t)[q]) & 0xC0) == 0x80) ++q;
-                                    t->erase(p, q - p);
-                                    chart_off = static_cast<int>(p);
-                                } else {
-                                    chart_delete_row();
-                                }
-                            }
-                            break;
-                        case SDLK_TAB: chart_move_slot(shift ? -1 : 1); break;
-                        case SDLK_LEFT:
-                            if (chart_off > 0) {
-                                std::string* t = chart_sel_text();
-                                if (t != nullptr) {
-                                    size_t p = static_cast<size_t>(chart_off);
-                                    --p;
-                                    while (p > 0
-                                           && (static_cast<unsigned char>((*t)[p]) & 0xC0) == 0x80) {
-                                        --p;
-                                    }
-                                    chart_off = static_cast<int>(p);
-                                }
-                            } else {
-                                chart_move_slot(-1);
-                            }
-                            break;
-                        case SDLK_RIGHT: {
-                            std::string* t = chart_sel_text();
-                            if (t != nullptr && chart_off < static_cast<int>(t->size())) {
-                                size_t p = static_cast<size_t>(chart_off) + 1;
-                                while (p < t->size()
-                                       && (static_cast<unsigned char>((*t)[p]) & 0xC0) == 0x80) {
-                                    ++p;
-                                }
-                                chart_off = static_cast<int>(p);
-                            } else {
-                                chart_move_slot(1);
-                            }
-                            break;
-                        }
-                        case SDLK_RETURN:
-                        case SDLK_KP_ENTER:
-                            chart_apply();
-                            break;
-                        default: break;
-                    }
-                    break;
-                }
                 handle_key(e.key);
                 break;
             case SDL_EVENT_MOUSE_WHEEL: {
                 float dy = e.wheel.y;
                 if (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) dy = -dy;
                 if (dy == 0.0f) break;
+                if (outline_open && ui::contains(outline_rect, e.wheel.mouse_x, e.wheel.mouse_y)) {
+                    outline_offset += dy > 0 ? -3 : 3;
+                    break;
+                }
                 float my = 0.0f;
                 SDL_GetMouseState(nullptr, &my);
                 if (SDL_GetModState() & SDL_KMOD_CTRL) {
@@ -4706,7 +5149,8 @@ int main(int argc, char** argv) {
                 && app.doc.blocks[1].type == md::BlockType::CodeBlock
                 && app.doc.blocks[1].lang == "math"
                 && !app.doc.blocks[1].inlines.empty()
-                && app.doc.blocks[1].inlines[0].text.find("\\frac") != std::string::npos;
+                && app.doc.blocks[1].inlines[0].text.find("\\frac") != std::string::npos
+                && app.doc.blocks[1].inlines[0].text.find("\\frac{a}{b}") != std::string::npos;
             if (!has_math) {
                 const md::Block& bad = app.doc.blocks.size() >= 2 ? app.doc.blocks[1] : app.doc.blocks[0];
                 std::fprintf(stderr, "selftest: formula apply failed (block lang='%s' text='%s')\n",
@@ -5430,6 +5874,15 @@ int main(int argc, char** argv) {
             // 3. Chart editor: slots selectable when 0/empty, row cap at 12
             {
                 app.chart_open_new();
+                app.chart_edit.title = "Подписки";
+                app.chart_edit.labels = {"Январь", "Февраль", "Март", "Апрель"};
+                app.chart_edit.values = {"42", "67", "58", "81"};
+                app.chart_select(1, true);
+                if (!save_frame(screenshot.substr(0, screenshot.find_last_of('.')) + "_charteditor.bmp")) {
+                    app.shutdown();
+                    return 1;
+                }
+                app.chart_open_new();
                 app.frame();
                 for (int i = 0; i < 4; ++i) app.chart_add_row();
                 app.chart_select(1, true); // value cell of an empty row
@@ -5576,6 +6029,11 @@ int main(int argc, char** argv) {
                 && app.find_current == 0 && app.editor.has_selection());
             app.dispatch(key_mod(SDLK_RETURN, SDL_KMOD_NONE));
             expect("Enter selects next match", app.find_current == 1);
+            app.dispatch(key_mod(SDLK_ESCAPE, SDL_KMOD_NONE));
+            app.dispatch(key_mod(SDLK_F3, SDL_KMOD_NONE));
+            expect("F3 resumes previous search", app.find_current == 0);
+            app.dispatch(key_mod(SDLK_F3, SDL_KMOD_SHIFT));
+            expect("Shift+F3 wraps backwards", app.find_current == 1);
 
             app.dispatch(key_mod(SDLK_H, SDL_KMOD_CTRL));
             expect("ctrl+H opens replace", app.find_open && app.find_replace_mode);
@@ -5609,6 +6067,130 @@ int main(int argc, char** argv) {
                 return 1;
             }
 
+            md::import_markdown("# Запуск проекта\n\nПлан команды на **пятницу**.\n\n"
+                                "## Подготовка\n\n- [X] Собрать материалы\n"
+                                "    - [x] Согласовать текст\n    - [ ] Проверить иллюстрации\n"
+                                "- [ ] Подготовить презентацию\n\n## Публикация\n\n"
+                                "1. [ ] Выпустить заметку\n2. [ ] Отправить ссылку\n", true, app.doc);
+            app.dialect = 1;
+            app.file_path.clear();
+            app.status.clear();
+            app.editor.set_caret({2, 0, 0});
+            app.history.reset(app.doc, app.editor.caret(), app.editor.anchor());
+            app.doc_dirty = true;
+            app.scroll_y = 0;
+            for (bool light : {false, true}) {
+                app.light_theme = light;
+                app.ui.palette = light ? ui::light_palette() : ui::dark_palette();
+                const auto prefix = screenshot.substr(0, screenshot.find_last_of('.'));
+                if (!save_frame(prefix + (light ? "_tasks-light.bmp" : "_tasks-dark.bmp"))) {
+                    app.shutdown();
+                    return 1;
+                }
+            }
+            using md::Task;
+            const auto ctrl_shift = static_cast<SDL_Keymod>(SDL_KMOD_CTRL | SDL_KMOD_SHIFT);
+            const auto original = app.doc;
+            md::Document reopened;
+            md::import_markdown(md::export_markdown(original, true), true, reopened);
+            expect("nested task round trip", reopened == original && reopened.blocks.size() == 10);
+            expect("task text excludes markers", app.word_count == 20
+                && md::find_all(original, "[x]").empty());
+            const auto box = app.layout.boxes.at(4);
+            SDL_Event click_task{};
+            click_task.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+            click_task.button.button = SDL_BUTTON_LEFT;
+            click_task.button.x = app.doc_viewport.x + box.task_x + box.task_size/2;
+            click_task.button.y = app.doc_viewport.y + box.task_y + box.task_size/2 - app.scroll_y;
+            app.dispatch(click_task);
+            click_task.type = SDL_EVENT_MOUSE_BUTTON_UP;
+            app.dispatch(click_task);
+            expect("mouse toggles nested checkbox", app.doc.blocks[4].task == Task::Open);
+            app.dispatch(key_mod(SDLK_Z, SDL_KMOD_CTRL));
+            expect("undo checkbox", app.doc == original);
+            app.editor.set_caret({4, 0, 0});
+            app.dispatch(key_mod(SDLK_UP, SDL_KMOD_ALT));
+            expect("child cannot precede parent", app.doc == original);
+            app.dispatch(key_mod(SDLK_UP, SDL_KMOD_CTRL));
+            app.dispatch(key_mod(SDLK_DOWN, SDL_KMOD_ALT));
+            expect("move with children", app.doc.blocks[4] == original.blocks[3]
+                && app.doc.blocks[6] == original.blocks[5]);
+            app.dispatch(key_mod(SDLK_Z, SDL_KMOD_CTRL));
+            app.dispatch(key_mod(SDLK_BACKSPACE, SDL_KMOD_NONE));
+            expect("removed parent rebases children", app.doc.blocks[4].depth == 0 &&
+                   app.doc.blocks[5].depth == 0 && app.doc.blocks[4].task == Task::Done);
+            app.dispatch(key_mod(SDLK_Z, SDL_KMOD_CTRL));
+            app.dispatch(key_mod(SDLK_O, ctrl_shift));
+            expect("numbered task retains check", app.doc.blocks[3].ordered && app.doc.blocks[3].task == Task::Done);
+            app.dispatch(key_mod(SDLK_Z, SDL_KMOD_CTRL));
+            app.dispatch(key_mod(SDLK_D, SDL_KMOD_CTRL));
+            expect("duplicate subtree", app.doc.blocks.size() == 13 && app.editor.caret().block == 6);
+            app.dispatch(key_mod(SDLK_Z, SDL_KMOD_CTRL));
+            expect("undo duplicate", app.doc == original);
+            app.dispatch(key_mod(SDLK_D, SDL_KMOD_CTRL));
+            app.dispatch(key_mod(SDLK_TAB, SDL_KMOD_NONE));
+            expect("indent subtree", app.doc.blocks[6].depth == 1 && app.doc.blocks[7].depth == 2);
+            app.dispatch(key_mod(SDLK_TAB, SDL_KMOD_SHIFT));
+            expect("outdent subtree", app.doc.blocks[6].depth == 0 && app.doc.blocks[7].depth == 1);
+            app.dispatch(key_mod(SDLK_Z, SDL_KMOD_CTRL));
+            app.dispatch(key_mod(SDLK_Z, SDL_KMOD_CTRL));
+            app.dispatch(key_mod(SDLK_Z, SDL_KMOD_CTRL));
+            expect("undo nested changes", app.doc == original);
+            app.dispatch(key_mod(SDLK_EQUALS, SDL_KMOD_CTRL));
+            app.frame();
+            expect("keyboard zoom", app.zoom > 1 && app.layout.boxes[4].task_size > box.task_size);
+            app.dispatch(key_mod(SDLK_0, SDL_KMOD_CTRL));
+            expect("zoom reset", app.zoom == 1);
+
+            md::import_markdown("a[b](url) и **текст**", true, app.doc);
+            app.editor.set_caret({0,0,0});
+            app.doc_dirty = true;
+            app.frame();
+            app.dispatch(key_mod(SDLK_F, SDL_KMOD_CTRL));
+            app.dispatch(text_in("ab"));
+            expect("search crosses style boundary", app.find_matches.size() == 1);
+            app.find_replacement = "z";
+            app.find_replace_current();
+            expect("replacement does not inherit trailing link",
+                   md::export_markdown(app.doc, true).find("z и **текст**") == 0);
+            app.close_find();
+            app.editor.select_all();
+            app.dispatch(text_in("- [x] "));
+            app.dispatch(text_in("Один два"));
+            app.dispatch(key_mod(SDLK_LEFT, SDL_KMOD_CTRL));
+            expect("UTF-8 word movement", app.editor.caret().offset == 9);
+            app.dispatch(key_mod(SDLK_DELETE, SDL_KMOD_CTRL));
+            expect("delete word", app.doc.blocks[0].inlines[0].text == "Один ");
+            app.dispatch(key_mod(SDLK_RETURN, SDL_KMOD_NONE));
+            expect("continue task unchecked", app.doc.blocks.size() == 2 &&
+                   app.doc.blocks[0].task == Task::Done && app.doc.blocks[1].task == Task::Open);
+            app.dispatch(key_mod(SDLK_TAB, SDL_KMOD_NONE));
+            app.dispatch(key_mod(SDLK_RETURN, SDL_KMOD_CTRL));
+            expect("keyboard toggle nested", app.doc.blocks[1].task == Task::Done && app.doc.blocks[1].depth == 1);
+            app.dispatch(key_mod(SDLK_RETURN, SDL_KMOD_NONE));
+            app.dispatch(key_mod(SDLK_RETURN, SDL_KMOD_NONE));
+            expect("empty task exits list", app.doc.blocks[1].type == md::BlockType::Paragraph);
+            app.dispatch(key_mod(SDLK_X, ctrl_shift));
+            expect("convert paragraph to task", app.doc.blocks[1].task == Task::Open);
+            app.doc.blocks.assign(70, original.blocks[0]);
+            app.editor.set_caret({0,0,0});
+            app.doc_dirty = true;
+            app.frame();
+            SDL_Event wheel{};
+            wheel.type = SDL_EVENT_MOUSE_WHEEL;
+            wheel.wheel.mouse_x = 20;
+            wheel.wheel.mouse_y = app.outline_rect.y + 52;
+            wheel.wheel.y = -1;
+            app.dispatch(wheel);
+            app.frame();
+            expect("independent outline scroll", app.outline_rows.front().second == 3 && app.scroll_y == 0);
+            app.dispatch(key_mod(SDLK_PAGEDOWN, SDL_KMOD_SHIFT));
+            expect("page selection", app.editor.has_selection() && app.editor.caret().block > 1);
+            app.dispatch(key_mod(SDLK_PAGEUP, SDL_KMOD_NONE));
+            expect("page up", app.editor.caret().block == 0);
+            app.toggle_outline();
+            app.light_theme = false;
+            app.ui.palette = ui::dark_palette();
             if (!ok) {
                 app.shutdown();
                 return 1;
@@ -5734,10 +6316,179 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        {
+            bool ok = true;
+            auto check = [&](bool pass, const char* message) {
+                if (!pass) {
+                    std::fprintf(stderr, "selftest visual editors failed: %s\n", message);
+                    ok = false;
+                }
+            };
+            auto press = [&](SDL_Keycode key, SDL_Keymod mod = SDL_KMOD_NONE) {
+                SDL_Event event{};
+                event.type = SDL_EVENT_KEY_DOWN;
+                event.key.key = key;
+                event.key.mod = mod;
+                app.dispatch(event);
+            };
+            auto type = [&](const char* text) {
+                SDL_Event event{};
+                event.type = SDL_EVENT_TEXT_INPUT;
+                event.text.text = text;
+                app.dispatch(event);
+            };
+            auto click = [&](float x, float y) {
+                SDL_Event event{};
+                event.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+                event.button.button = SDL_BUTTON_LEFT;
+                event.button.x = x;
+                event.button.y = y;
+                app.dispatch(event);
+                app.frame();
+                event.type = SDL_EVENT_MOUSE_BUTTON_UP;
+                app.dispatch(event);
+                app.frame();
+            };
+            const auto prefix = screenshot.substr(0, screenshot.find_last_of('.'));
+            const auto original = app.doc;
+            app.history.reset(app.doc, app.editor.caret(), app.editor.anchor());
+            app.formula_open_new();
+            type("x");
+            press(SDLK_SLASH, SDL_KMOD_CTRL);
+            press(SDLK_R, SDL_KMOD_CTRL);
+            type("a");
+            press(SDLK_TAB);
+            type("b");
+            check(md::math_to_latex(app.formula_edit).find("x\\frac{\\sqrt{a}}{b}") != std::string::npos,
+                  "nested fraction after text, Tab before draw");
+            press(SDLK_Z, SDL_KMOD_CTRL);
+            check(app.field_text() == nullptr, "undo empty slot");
+            press(SDLK_Y, SDL_KMOD_CTRL);
+            check(app.field_text() && *app.field_text() == "b", "redo slot");
+            press(SDLK_ESCAPE);
+            check(app.discard_pending && app.doc == original, "confirm discard");
+            app.frame();
+            click(app.width - 225.f, app.height - 40.f);
+            check(!app.discard_pending && app.formula_editor_open, "resume editing");
+            press(SDLK_RETURN);
+            check(!app.visual_open() && app.doc.blocks.size() == original.blocks.size() + 1, "apply formula");
+            press(SDLK_Z, SDL_KMOD_CTRL);
+            check(app.doc == original, "one document undo");
+            app.formula_open_new();
+            type("αβ");
+            press(SDLK_LEFT, SDL_KMOD_SHIFT);
+            press(SDLK_R, SDL_KMOD_CTRL);
+            check(md::math_to_latex(app.formula_edit).find("α\\sqrt{β}") != std::string::npos,
+                  "wrap selection");
+            press(SDLK_ESCAPE);
+            press(SDLK_ESCAPE);
+            app.diag_open_new();
+            type("Вход");
+            press(SDLK_INSERT, SDL_KMOD_SHIFT);
+            type("Выход");
+            app.connect_nodes(0);
+            type("Готово");
+            press(SDLK_DELETE);
+            check(app.diag_edit.nodes.size() == 2 && app.diag_edit.edges.size() == 1, "safe edge Delete");
+            press(SDLK_DELETE, SDL_KMOD_CTRL);
+            check(app.diag_edit.edges.empty(), "delete selected edge");
+            press(SDLK_Z, SDL_KMOD_CTRL);
+            check(app.diag_edit.edges.size() == 1 && app.diag_edit.edges[0].label == "Готово",
+                  "restore edge");
+            press(SDLK_TAB);
+            press(SDLK_HOME);
+            press(SDLK_DELETE);
+            check(app.diag_edit.nodes[0].label == "ход", "UTF-8 Delete");
+            press(SDLK_DELETE, SDL_KMOD_CTRL);
+            press(SDLK_Z, SDL_KMOD_CTRL);
+            check(app.diag_edit.nodes.size() == 2 && app.diag_edit.edges.size() == 1,
+                  "restore node with connections");
+            press(SDLK_ESCAPE);
+            press(SDLK_ESCAPE);
+            app.chart_open_new();
+            type("Май");
+            press(SDLK_TAB);
+            type("12,5");
+            press(SDLK_DELETE);
+            press(SDLK_HOME);
+            press(SDLK_BACKSPACE);
+            check(app.chart_edit.values[0] == "12,5" && app.chart_edit.labels[0] == "Май",
+                  "safe row boundaries");
+            press(SDLK_D, SDL_KMOD_CTRL);
+            press(SDLK_A, SDL_KMOD_CTRL);
+            type("7");
+            press(SDLK_UP, SDL_KMOD_ALT);
+            check(app.chart_edit.values == std::vector<std::string>{"7", "12,5"}, "duplicate and reorder");
+            press(SDLK_A, SDL_KMOD_CTRL);
+            type("abc");
+            press(SDLK_RETURN);
+            check(app.chart_editor_open && !app.draft_warning.empty(), "invalid data stays editable");
+            app.paste_rows("Май\t12,5\r\nИюнь\t18\n");
+            check(app.chart_edit.values == std::vector<std::string>{"12,5", "18"}, "paste rows");
+            app.chart_select(0, false);
+            app.frame();
+            click(app.grid_rect.x + 34, app.grid_rect.y + 40);
+            check(app.field_anchor == 0 && app.chart_sel == 0 && !app.chart_sel_value, "grid selection");
+            type("Тест");
+            check(app.chart_edit.labels[0] == "Тест", "replace selected cell");
+            click(58, app.height - 50);
+            check(app.chart_edit.labels[0] == "Май", "undo by button");
+            app.paste_rows("A\t1\nbroken");
+            check(app.chart_edit.labels[0] == "Май", "atomic paste failure");
+            app.chart_select(-1, false);
+            type("Итоги");
+            app.chart_edit.kind = md::ChartKind::Pie;
+            auto restored = md::chart_from_text(md::chart_to_mermaid(app.chart_edit));
+            check(restored.title == "Итоги" && restored.values[0] == "12.5", "pie decimal and title");
+            restored = md::chart_from_text("xychart-beta\nx-axis [\"\", \"B\"]\nbar [1234567890123456, 12]");
+            check(restored.labels == std::vector<std::string>{"", "B"} &&
+                      md::chart_to_mermaid(restored).find("1234567890123456") != std::string::npos,
+                  "empty category and exact digits");
+            bool supported = true;
+            md::chart_from_text("xychart-beta\nx-axis [\"A\"]\nbar [1]\nline [2]", &supported);
+            check(!supported, "multi-series overwrite refused");
+            md::chart_from_text("xychart-beta\nx-axis [\"A\"]\nbar [1]\nbar [2]", &supported);
+            check(!supported, "duplicate series overwrite refused");
+            for (const char* source : {"pie title Продажи\n  \"A\" : 10", "pie\ntitle Продажи\n  \"A\" : 10",
+                                       "xychart-beta\ntitle Продажи\nx-axis [\"A\"]\nbar [10]"}) {
+                auto chart = md::chart_from_text(source, &supported);
+                check(supported && chart.title == "Продажи", "unquoted chart title");
+                chart.values = {"42"};
+                const auto saved = md::chart_from_text(md::chart_to_mermaid(chart), &supported);
+                check(supported && saved.title == "Продажи", "chart title survives editing");
+            }
+            auto flow = md::diag_from_text("flowchart LR\nA --> B", &supported);
+            check(supported && flow.lr && flow.edges.size() == 1, "flowchart direction");
+            if (!flow.edges.empty()) {
+                flow.edges[0].label = "A|B|C #124; \"Тест\"";
+                const auto saved = md::diag_from_text(md::diag_to_mermaid(flow), &supported);
+                check(supported && saved.lr && saved.edges.size() == 1 &&
+                      saved.edges[0].label == flow.edges[0].label, "edge label round trip");
+            }
+            SDL_SetWindowSize(app.window, 560, 400);
+            app.light_theme = true;
+            app.ui.palette = ui::light_palette();
+            for (int i = 0; i < 3; ++i) {
+                if (i == 1) app.diag_open_new();
+                if (i == 2) app.formula_open_new();
+                app.frame();
+                check(save_frame(prefix + "_compact" + std::to_string(i) + ".bmp"), "compact editor capture");
+            }
+            for (int i = 0; i < 65; ++i) type("a");
+            for (int i = 0; i < 64; ++i) press(SDLK_Z, SDL_KMOD_CTRL);
+            press(SDLK_ESCAPE);
+            check(app.discard_pending && app.doc == original, "history eviction preserves discard guard");
+            if (!ok) {
+                app.shutdown();
+                return 1;
+            }
+            std::printf(
+                "selftest visual editors ok: drafts, navigation, connections, chart data, compact layout\n");
+        }
         std::printf("selftest links ok: insert, export, file thumbnail\n");
         std::printf("selftest code block tab ok: indent, outdent, selection\n");
         std::printf("selftest inline formulas and code language ok\n");
-        std::printf("selftest find/outline ok: search, replace, word count, outline\n");
+        std::printf("selftest find/outline ok: search, replace, word count, outline, tasks, block moves, words, zoom, pages\n");
         std::printf("selftest edit ok: insert/split/merge/select/delete/roundtrip\n");
         app.shutdown();
         return 0;

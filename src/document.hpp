@@ -51,6 +51,8 @@ inline bool is_file_link(const Inline& inl) {
 
 enum class TableAlign : std::uint8_t { None, Left, Center, Right };
 
+enum class Task { None, Open, Done };
+
 struct Block {
     Block() = default;
     Block(BlockType t, int lvl, std::vector<Inline> in)
@@ -59,6 +61,7 @@ struct Block {
     BlockType type = BlockType::Paragraph;
     int level = 0; // heading 1..6, unused otherwise
     std::vector<Inline> inlines;
+    Task task = Task::None;
     int depth = 0;        // list nesting, ListItem only
     bool ordered = false; // numbered list item, ListItem only
     std::string lang;     // fenced code block language (e.g. "mermaid", "latex", "math")
@@ -95,7 +98,7 @@ inline bool operator==(const Inline& a, const Inline& b) {
 
 inline bool operator==(const Block& a, const Block& b) {
     return a.type == b.type && a.level == b.level && a.depth == b.depth
-        && a.ordered == b.ordered && a.lang == b.lang && a.inlines == b.inlines
+        && a.task == b.task && a.ordered == b.ordered && a.lang == b.lang && a.inlines == b.inlines
         && a.cells == b.cells && a.aligns == b.aligns;
 }
 

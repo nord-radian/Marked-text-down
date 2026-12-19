@@ -31,15 +31,23 @@ std::string fold_case(const std::string& s) {
 
 void search_container(const std::vector<Inline>& inls, int block, int cell,
                       const std::string& query, std::vector<Match>& out) {
-    for (int ii = 0; ii < static_cast<int>(inls.size()); ++ii) {
-        const std::string text = fold_case(inls[ii].text);
-        size_t pos = text.find(query);
-        while (pos != std::string::npos) {
-            const int b = static_cast<int>(pos);
-            const int e = static_cast<int>(pos + query.size());
-            out.push_back(Match{Pos{block, ii, b, cell}, Pos{block, ii, e, cell}});
-            pos = text.find(query, pos + query.size());
+    std::string text;
+    for (const auto& run : inls) text += run.text;
+    text = fold_case(text);
+    // Matches are ordered and disjoint. Map offsets back in one forward pass.
+    size_t index = 0, base = 0;
+    auto position = [&](size_t offset, bool end) {
+        while (index + 1 < inls.size()) {
+            const size_t limit = base + inls[index].text.size();
+            if (offset < limit || (end && offset == limit)) break;
+            base = limit;
+            ++index;
         }
+        return Pos{block, static_cast<int>(index), static_cast<int>(offset - base), cell};
+    };
+    for (size_t pos = text.find(query); pos != std::string::npos;
+         pos = text.find(query, pos + query.size())) {
+        out.push_back({position(pos, false), position(pos + query.size(), true)});
     }
 }
 

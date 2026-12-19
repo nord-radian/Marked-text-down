@@ -33,6 +33,7 @@ std::string chart_to_mermaid(const ChartModel& model);
 ChartModel chart_from_text(const std::string& text, bool* ok = nullptr);
 
 // Numeric value of a data point (accepts a comma as the decimal separator).
+bool valid_chart_value(const std::string& s, ChartKind kind);
 double chart_value(const std::string& s);
 
 } // namespace md

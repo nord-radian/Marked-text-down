@@ -1,6 +1,7 @@
 #include "chart_draw.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cmath>
 
 namespace md {
@@ -148,6 +149,8 @@ Size render_xy(ui::Context* ctx, FontBook& fonts, const ChartModel& m,
     }
     // Grid steps are round numbers and the scale ends on grid lines.
     const double raw_span = vmax > vmin ? vmax - vmin : 1.0;
+    if (!std::isfinite(raw_span) || raw_span > 1e300 || raw_span < 1e-300)
+        return placeholder(ctx, fonts, x, y, max_w, "…");
     const double raw_step = raw_span / nice_ticks(raw_span);
     const double magnitude = std::pow(10.0, std::floor(std::log10(raw_step)));
     double step = magnitude * 10.0;
@@ -196,9 +199,12 @@ Size render_xy(ui::Context* ctx, FontBook& fonts, const ChartModel& m,
         const double val = vmin + step * static_cast<double>(i);
         const float ty = y_of(val);
         SDL_RenderLine(ctx->renderer, plot_x, ty, plot_x + plot_w, ty);
-        std::string lbl = std::to_string(static_cast<long long>(val));
-        if (val != static_cast<double>(static_cast<long long>(val))) {
-            lbl = std::to_string(val);
+        std::string lbl = std::to_string(val);
+        if (std::abs(val) >= 1e8 || (val != 0 && std::abs(val) < 1e-5)) {
+            char buffer[32];
+            std::snprintf(buffer, sizeof(buffer), "%.3g", val);
+            lbl = buffer;
+        } else {
             if (lbl.find('.') != std::string::npos) {
                 while (!lbl.empty() && lbl.back() == '0') lbl.pop_back();
                 if (!lbl.empty() && lbl.back() == '.') lbl.pop_back();
@@ -342,12 +348,14 @@ Size render_pie(ui::Context* ctx, FontBook& fonts, const ChartModel& m,
 
     double total = 0.0;
     for (const std::string& s : m.values) total += std::max(0.0, chart_value(s));
+    if (!std::isfinite(total)) return placeholder(ctx, fonts, x, y, max_w, "…");
     if (total <= 0.0) {
-        for (size_t i = 0; i < n; ++i) total += 1.0; // equal shares
+        total = 1; // no wedges until there is a positive value
     }
 
     float size = max_w * 0.48f;
-    if (size < 120.0f) size = 120.0f;
+    if (max_w < 310.f) size = 82.f;
+    else if (size < 120.0f) size = 120.0f;
     if (size > 170.0f) size = 170.0f;
     const float top_pad = kPad + (m.title.empty() ? 0.0f : kTitleH);
     const float legend_x = x + size + kPad * 2.5f;
@@ -370,7 +378,7 @@ Size render_pie(ui::Context* ctx, FontBook& fonts, const ChartModel& m,
     double angle = -kPi / 2.0f; // start at the top
 
     for (size_t i = 0; i < n; ++i) {
-        const double v = total <= 0.0 ? 1.0 : std::max(0.0, chart_value(m.values[i]));
+        const double v = std::max(0.0, chart_value(m.values[i]));
         const double frac = v / total;
         if (frac <= 0.0001) continue;
         const double a0 = angle;
@@ -405,8 +413,11 @@ Size render_pie(ui::Context* ctx, FontBook& fonts, const ChartModel& m,
         const bool sel_cat = is_selected(selected, static_cast<int>(i), false);
         const bool sel_val = is_selected(selected, static_cast<int>(i), true);
         ui::fill_rect(*ctx, {legend_x, legend_y + 2.0f, 10.0f, 10.0f}, c);
-        const std::string cl = m.labels[i].empty() ? (edit_mode ? "" : "Доля") : m.labels[i];
-        const std::string vl = m.values[i].empty() ? (edit_mode ? "" : "0") : m.values[i];
+        const float available = std::max(66.f, total_w - (legend_x - x) - 30.f);
+        const std::string cl = fit_chart_label(f, m.labels[i].empty() ? (edit_mode ? "" : "Доля") : m.labels[i],
+                                               available*.55f - 12);
+        const std::string vl = fit_chart_label(f, m.values[i].empty() ? (edit_mode ? "" : "0") : m.values[i],
+                                               available*.45f - 12);
         const float label_w = std::max(36.0f, ui::text_width(f, cl) + 12.0f);
         const float val_w = std::max(30.0f, ui::text_width(f, vl) + 12.0f);
         const float gap = 14.0f;

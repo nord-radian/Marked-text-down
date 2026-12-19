@@ -10,6 +10,26 @@ namespace {
 
 constexpr int kMaxListDepth = 4;
 
+int after_subtree(const Document& doc, int root) {
+    int end = root + 1;
+    while (end < static_cast<int>(doc.blocks.size()) &&
+           doc.blocks[end].type == BlockType::ListItem &&
+           doc.blocks[end].depth > doc.blocks[root].depth) ++end;
+    return end;
+}
+
+// Removing a list marker splits the list. Rebase the following branches
+// so the first remaining item starts at the left margin, including on disk.
+void rebase_list(Document& doc, int first) {
+    int base = 0;
+    for (int i = first; i < static_cast<int>(doc.blocks.size()); ++i) {
+        auto& item = doc.blocks[i];
+        if (item.type != BlockType::ListItem || !item.depth) break;
+        base = i == first ? item.depth : std::min(base, item.depth);
+        item.depth -= base;
+    }
+}
+
 bool is_table(const Document& doc, int block) {
     return doc.blocks[block].type == BlockType::Table;
 }
@@ -438,7 +458,12 @@ void Editor::newline() {
     }
 
     if (b.type == BlockType::ListItem && is_blank(b.inlines)) {
-        // Enter on an empty item leaves the list.
+        if (b.task != Task::None && b.depth > 0) {
+            indent(-1);
+            return;
+        }
+        rebase_list(doc_, caret_.block + 1);
+        b.task = Task::None;
         b.type = BlockType::Paragraph;
         b.depth = 0;
         b.ordered = false;
@@ -461,13 +486,19 @@ void Editor::newline() {
     Block next;
     next.type = (b.type == BlockType::Heading || b.type == BlockType::Rule)
         ? BlockType::Paragraph : b.type;
+    if (b.task != Task::None) {
+        next.task = Task::Open;
+        if (is_blank(b.inlines)) std::swap(b.task, next.task);
+    }
     next.depth = b.depth;
     next.ordered = b.ordered;
     next.inlines = std::move(rest);
     ensure_inlines(next.inlines);
 
-    doc_.blocks.insert(doc_.blocks.begin() + caret_.block + 1, std::move(next));
-    collapse_to(Pos{caret_.block + 1, 0, 0, -1});
+    const int at = b.task != Task::None && is_blank(next.inlines)
+        ? after_subtree(doc_, caret_.block) : caret_.block + 1;
+    doc_.blocks.insert(doc_.blocks.begin() + at, std::move(next));
+    collapse_to(Pos{at, 0, 0, -1});
     blink_tick = SDL_GetTicks();
 }
 
@@ -526,6 +557,12 @@ void Editor::backspace() {
         if (cur.type != BlockType::Paragraph) {
             // At the start of a heading, quote, list item or code block, backspace
             // turns the block back into a paragraph first.
+            if (cur.task != Task::None && cur.depth > 0) {
+                indent(-1);
+                return;
+            }
+            if (cur.type == BlockType::ListItem) rebase_list(doc_, caret_.block + 1);
+            cur.task = Task::None;
             cur.type = BlockType::Paragraph;
             cur.level = 0;
             cur.depth = 0;
@@ -652,14 +689,8 @@ void Editor::delete_selection() {
     const auto [s, e] = selection();
 
     if (s.block == e.block) {
-        std::vector<Inline>& inls = cont(s);
-        if (s.inl == e.inl) {
-            inls[s.inl].text.erase(s.offset, e.offset - s.offset);
-        } else {
-            inls[s.inl].text.erase(s.offset);
-            inls[e.inl].text.erase(0, e.offset);
-            inls.erase(inls.begin() + s.inl + 1, inls.begin() + e.inl);
-        }
+        replace_match("");
+        return;
     } else {
         Block& sb = doc_.blocks[s.block];
         Block& eb = doc_.blocks[e.block];
@@ -682,6 +713,134 @@ void Editor::delete_selection() {
     blink_tick = SDL_GetTicks();
 }
 
+// Search matches stay inside one paragraph or table cell. Replace in
+// the first run before normalizing, preserving its style and link target.
+void Editor::replace_match(const std::string& value) {
+    auto [a, b] = selection();
+    auto& runs = cont(a);
+    if (a.inl == b.inl) {
+        runs[a.inl].text.replace(a.offset, b.offset - a.offset, value);
+    } else {
+        runs[a.inl].text.erase(a.offset);
+        runs[a.inl].text += value;
+        runs[b.inl].text.erase(0, b.offset);
+        const int limit = b.inl + (runs[b.inl].text.empty() ? 1 : 0);
+        runs.erase(runs.begin() + a.inl + 1, runs.begin() + limit);
+    }
+    a.offset += static_cast<int>(value.size());
+    set_caret(a);
+    normalize_caret();
+}
+
+void Editor::recognize_task() {
+    Block& b = doc_.blocks[caret_.block];
+    if ((b.type != BlockType::Paragraph && b.type != BlockType::ListItem)
+        || b.task != Task::None || caret_.inl != 0 || b.inlines[0].style
+        || !b.inlines[0].href.empty()) return;
+    auto& text = b.inlines[0].text;
+    const int prefix = b.type == BlockType::Paragraph ? 2 : 0;
+    if (prefix && text.rfind("- ", 0) && text.rfind("* ", 0) && text.rfind("+ ", 0)) return;
+    if (caret_.offset != prefix + 4) return;
+    const auto box = text.substr(prefix, 4);
+    if (box != "[ ] " && box != "[x] " && box != "[X] ") return;
+    b.type = BlockType::ListItem;
+    b.task = box[1] == ' ' ? Task::Open : Task::Done;
+    text.erase(0, prefix + 4);
+    caret_.offset -= prefix + 4;
+    anchor_ = caret_;
+}
+
+void Editor::toggle_tasks(bool check) {
+    auto [a, b] = selection();
+    bool all = true;
+    for (int i = a.block; i <= b.block; ++i) {
+        const auto& item = doc_.blocks[i];
+        if (check ? item.task == Task::Open : item.task == Task::None) all = false;
+    }
+    for (int i = a.block; i <= b.block; ++i) {
+        auto& item = doc_.blocks[i];
+        if (check) {
+            if (item.task != Task::None) item.task = all ? Task::Open : Task::Done;
+        } else if (item.type == BlockType::Paragraph || item.type == BlockType::ListItem) {
+            item.type = BlockType::ListItem;
+            if (all) item.task = Task::None;
+            else if (item.task == Task::None) item.task = Task::Open;
+        }
+    }
+}
+
+void Editor::rearrange(int direction, bool duplicate) {
+    auto [a, b] = selection();
+    auto& blocks = doc_.blocks;
+    // A list item travels with its children. Nested items can only swap
+    // with siblings, so the first child cannot move above its parent.
+    const int size = static_cast<int>(blocks.size());
+    auto depth = [&](int i) {
+        return blocks[i].type == BlockType::ListItem ? blocks[i].depth : 0;
+    };
+    const int level = depth(a.block);
+    for (int i = a.block; i <= b.block; ++i)
+        if (depth(i) < level) return;
+    while (b.block + 1 < size && depth(b.block + 1) > level) ++b.block;
+    auto first = blocks.begin() + a.block;
+    auto last = blocks.begin() + b.block + 1;
+    int delta = direction;
+    if (duplicate) {
+        std::vector<Block> copy(first, last);
+        blocks.insert(last, copy.begin(), copy.end());
+        delta = direction > 0 ? static_cast<int>(copy.size()) : 0;
+    } else if (direction < 0 && first != blocks.begin()) {
+        int prev = a.block - 1;
+        while (prev > 0 && depth(prev) > level) --prev;
+        if (depth(prev) != level) return;
+        delta = prev - a.block;
+        std::rotate(blocks.begin() + prev, first, last);
+    } else if (direction > 0 && last != blocks.end()) {
+        if (depth(b.block + 1) != level) return;
+        const int end = after_subtree(doc_, b.block + 1);
+        delta = end - b.block - 1;
+        std::rotate(first, last, blocks.begin() + end);
+    } else return;
+    anchor_.block += delta;
+    caret_.block += delta;
+    goal_x_ = -1;
+}
+
+void Editor::move_paragraph(bool forward, bool extend) {
+    const int i = caret_.block;
+    Pos p = block_begin(i);
+    if (forward) p = i + 1 < static_cast<int>(doc_.blocks.size()) ? block_begin(i+1) : block_end(i);
+    else if (caret_ == p && i > 0) p = block_begin(i-1);
+    set_caret(p, extend && selectable(anchor_, p));
+    goal_x_ = -1;
+}
+
+void Editor::move_word(bool forward, bool extend, bool erase) {
+    if (erase && has_selection()) {
+        delete_selection();
+        return;
+    }
+    Pos p = caret_;
+    bool seen = false;
+    for (;;) {
+        const Pos q = forward ? move_right(p) : move_left(p);
+        if (q == p) break;
+        if (q.block != p.block || q.cell != p.cell) {
+            if (p == caret_ && !erase) p = q;
+            break;
+        }
+        const auto& t = cont(q)[q.inl].text;
+        const int offset = forward ? prev_char(t, q.offset) : q.offset;
+        const bool space = t[offset] == ' ' || t[offset] == '\t' || t[offset] == '\n' || t[offset] == '\r';
+        if (forward ? (!space && seen) : (space && seen)) break;
+        seen |= forward ? space : !space;
+        p = q;
+    }
+    goal_x_ = -1;
+    set_caret(p, (extend || erase) && selectable(anchor_, p));
+    if (erase && has_selection()) delete_selection();
+}
+
 void Editor::set_block(BlockType type, int level, bool ordered) {
     if (in_table()) return;
     const auto [s, e] = selection();
@@ -694,6 +853,7 @@ void Editor::set_block(BlockType type, int level, bool ordered) {
     for (int bi = s.block; bi <= e.block; ++bi) {
         Block& blk = doc_.blocks[bi];
         if (blk.type == BlockType::Table) continue;
+        if (all || type != BlockType::ListItem) blk.task = Task::None;
         if (all) {
             blk.type = BlockType::Paragraph;
             blk.level = 0;
@@ -708,6 +868,7 @@ void Editor::set_block(BlockType type, int level, bool ordered) {
             blk.depth = 0;
         }
     }
+    if (all || type != BlockType::ListItem) rebase_list(doc_, e.block + 1);
     pending_ = false;
     blink_tick = SDL_GetTicks();
 }
@@ -790,11 +951,25 @@ bool Editor::code_tab(bool outdent) {
 bool Editor::indent(int delta) {
     const auto [s, e] = selection();
     bool any = false;
-    for (int bi = s.block; bi <= e.block; ++bi) {
-        Block& blk = doc_.blocks[bi];
-        if (blk.type != BlockType::ListItem) continue;
-        blk.depth = std::clamp(blk.depth + delta, 0, kMaxListDepth);
-        any = true;
+    for (int i = s.block; i <= e.block;) {
+        const auto& item = doc_.blocks[i];
+        if (item.type != BlockType::ListItem) {
+            ++i;
+            continue;
+        }
+        const int end = after_subtree(doc_, i);
+        bool allowed = item.depth > 0;
+        if (delta > 0) {
+            allowed = i > 0 && doc_.blocks[i-1].type == BlockType::ListItem
+                && item.depth <= doc_.blocks[i-1].depth;
+            for (int j = i; j < end; ++j)
+                if (doc_.blocks[j].depth >= kMaxListDepth) allowed = false;
+        }
+        if (allowed) {
+            for (int j = i; j < end; ++j) doc_.blocks[j].depth += delta;
+            any = true;
+        }
+        i = end;
     }
     if (any) blink_tick = SDL_GetTicks();
     return any;

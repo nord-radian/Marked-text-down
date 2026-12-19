@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cmath>
+#include <charconv>
 
 namespace md {
 
@@ -26,6 +28,13 @@ bool starts_with(const std::string& s, const char* p) {
     size_t n = 0;
     while (p[n]) ++n;
     return s.size() >= n && s.compare(0, n, p) == 0;
+}
+
+std::string title_text(const std::string& raw) {
+    auto title = trim(raw);
+    if (title.size() >= 2 && title.front() == '"' && title.back() == '"')
+        title = title.substr(1, title.size() - 2);
+    return title;
 }
 
 // Flattens a label for the file: quotes and line breaks would break parsing.
@@ -74,10 +83,8 @@ std::vector<std::string> split_items(const std::string& body) {
         }
         cur.push_back(c);
     }
-    if (!trim(cur).empty() || !out.empty()) out.push_back(trim(cur));
-    out.erase(std::remove_if(out.begin(), out.end(),
-                             [](const std::string& s) { return s.empty(); }),
-              out.end());
+    // Empty categories are positional. Removing one shifts every later value.
+    if (!trim(body).empty()) out.push_back(trim(cur));
     return out;
 }
 
@@ -112,9 +119,35 @@ double chart_value(const std::string& s) {
     }
     char* end = nullptr;
     const double v = std::strtod(t.c_str(), &end);
-    if (end == t.c_str()) return 0.0;
+    if (end == t.c_str() || !std::isfinite(v)) return 0.0;
     // Trailing junk (units, words) is ignored: the user may type "12 шт."
     return v;
+}
+
+bool valid_chart_value(const std::string& s, ChartKind kind) {
+    std::string t = trim(s);
+    if (t.empty()) return true; // an empty cell is zero
+    std::replace(t.begin(),t.end(),',','.');
+    char* end = nullptr;
+    const double v = std::strtod(t.c_str(), &end);
+    return end != t.c_str() && *end == 0 && std::isfinite(v) &&
+        (kind != ChartKind::Pie || v >= 0);
+}
+
+static std::string number(double v) {
+    char buffer[64];
+    const auto result = std::to_chars(buffer, buffer+sizeof(buffer), v, std::chars_format::general);
+    return std::string(buffer, result.ptr);
+}
+
+static std::string cell_number(const std::string& value) {
+    // Keep digits beyond double precision when changing an unrelated field.
+    std::string t = trim(value);
+    if (t.empty()) return "0";
+    if (t.find_first_not_of("0123456789-+eE.,") != std::string::npos ||
+        !valid_chart_value(t,ChartKind::Bar)) return number(chart_value(t));
+    std::replace(t.begin(),t.end(),',','.');
+    return t;
 }
 
 std::string chart_to_mermaid(const ChartModel& model) {
@@ -126,9 +159,9 @@ std::string chart_to_mermaid(const ChartModel& model) {
         out += "\n";
         for (size_t i = 0; i < model.labels.size(); ++i) {
             const std::string label = clean(model.labels[i]);
-            const double v = i < model.values.size() ? chart_value(model.values[i]) : 0.0;
-            out += "    \"" + (label.empty() ? std::string("Доля") : label) + "\" : "
-                 + std::to_string(static_cast<long long>(v)) + "\n";
+            const auto v = i < model.values.size() ? cell_number(model.values[i]) : "0";
+            out += "    \"" + label + "\" : "
+                 + v + "\n";
         }
         return out;
     }
@@ -141,21 +174,19 @@ std::string chart_to_mermaid(const ChartModel& model) {
         if (i > 0) out += ", ";
         out += "\"" + clean(model.labels[i]) + "\"";
     }
-    out += "]\n    y-axis 0 --> ";
-    double vmax = 0.0;
-    for (size_t i = 0; i < model.values.size(); ++i) {
-        vmax = std::max(vmax, chart_value(model.values[i]));
+    double low = 0, high = 0;
+    for (const auto& cell : model.values) {
+        const double v = chart_value(cell);
+        low = std::min(low, v);
+        high = std::max(high, v);
     }
-    long long nice = 10;
-    while (nice < static_cast<long long>(vmax) + 1) nice *= 2;
-    out += std::to_string(nice) + "\n    ";
+    double nice = 10;
+    while (nice <= high && nice < 1e307) nice *= 2;
+    out += "]\n    y-axis " + number(low) + " --> " + number(std::max(high, nice)) + "\n    ";
     out += model.kind == ChartKind::Line ? "line [" : "bar [";
     for (size_t i = 0; i < model.values.size(); ++i) {
         if (i > 0) out += ", ";
-        const double v = chart_value(model.values[i]);
-        const long long iv = static_cast<long long>(v);
-        out += (v == static_cast<double>(iv)) ? std::to_string(iv)
-                                              : std::to_string(v);
+        out += cell_number(model.values[i]);
     }
     out += "]\n";
     return out;
@@ -176,6 +207,7 @@ ChartModel chart_from_text(const std::string& text, bool* ok) {
 
     bool pie = false;
     bool header_seen = false;
+    bool series_seen = false;
     bool failed = false;
     std::string bar_body, line_body, axis_body;
 
@@ -193,12 +225,8 @@ ChartModel chart_from_text(const std::string& text, bool* ok) {
             header_seen = true;
             pie = true;
             m.kind = ChartKind::Pie;
-            // `pie title "Text"` — the rest of the header line carries the title.
-            size_t q = t.find('"');
-            if (q != std::string::npos) {
-                const size_t e = t.find('"', q + 1);
-                m.title = e == std::string::npos ? t.substr(q + 1) : t.substr(q + 1, e - q - 1);
-            }
+            const auto title = low.find("title", 3);
+            if (title != std::string::npos) m.title = title_text(t.substr(title + 5));
             continue;
         }
         if (!header_seen) {
@@ -206,9 +234,13 @@ ChartModel chart_from_text(const std::string& text, bool* ok) {
             continue;
         }
 
+        if (starts_with(low, "title ") || starts_with(low, "title\t")) {
+            m.title = title_text(t.substr(5));
+            continue;
+        }
         if (pie) {
             // "Label" : 42
-            const size_t colon = t.find(':');
+            const size_t colon = t.rfind(':');
             if (colon == std::string::npos) {
                 failed = true;
                 continue;
@@ -223,14 +255,6 @@ ChartModel chart_from_text(const std::string& text, bool* ok) {
             continue;
         }
 
-        if (starts_with(low, "title")) {
-            const size_t q = t.find('"');
-            if (q != std::string::npos) {
-                const size_t e = t.find('"', q + 1);
-                m.title = e == std::string::npos ? t.substr(q + 1) : t.substr(q + 1, e - q - 1);
-            }
-            continue;
-        }
         if (starts_with(low, "x-axis")) {
             const size_t open = t.find('[');
             size_t end = 0;
@@ -244,6 +268,8 @@ ChartModel chart_from_text(const std::string& text, bool* ok) {
         }
         if (starts_with(low, "y-axis")) continue; // the scale is recomputed
         if (starts_with(low, "bar")) {
+            if (series_seen) failed = true; // the editor stores a single series
+            series_seen = true;
             const size_t open = t.find('[');
             size_t end = 0;
             std::string body;
@@ -256,6 +282,8 @@ ChartModel chart_from_text(const std::string& text, bool* ok) {
             continue;
         }
         if (starts_with(low, "line")) {
+            if (series_seen) failed = true; // the editor stores a single series
+            series_seen = true;
             const size_t open = t.find('[');
             size_t end = 0;
             std::string body;

@@ -248,6 +248,29 @@ DiagKind detect_kind(const std::vector<std::string>& lines) {
 
 // --- element lines ----------------------------------------------------------
 
+// Mermaid numeric entities keep delimiters out of the edge grammar.
+// Decode only once so a literal "#124;" survives an export and import.
+std::string edge_label(const std::string& text, bool encode) {
+    std::string out;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (encode && c == '|') out += "#124;";
+        else if (encode && c == '#') out += "#35;";
+        else if (encode && c == '"') out += "#34;";
+        else if (!encode && text.compare(i, 5, "#124;") == 0) {
+            out += '|';
+            i += 4;
+        } else if (!encode && text.compare(i, 4, "#35;") == 0) {
+            out += '#';
+            i += 3;
+        } else if (!encode && text.compare(i, 4, "#34;") == 0) {
+            out += '"';
+            i += 3;
+        } else out += c == '\n' || c == '\r' ? ' ' : c;
+    }
+    return out;
+}
+
 // `A["Label"] --> B{Decision} -->|Да| C` — a declaration, an edge chain, or
 // both. Returns false on anything not fully understood.
 bool parse_flow_line(const std::string& t, DiagModel& m) {
@@ -276,7 +299,7 @@ bool parse_flow_line(const std::string& t, DiagModel& m) {
         if (i < t.size() && t[i] == '|') {
             const size_t e = t.find('|', i + 1);
             if (e == std::string::npos) return false;
-            label = t.substr(i + 1, e - i - 1);
+            label = edge_label(t.substr(i + 1, e - i - 1), false);
             i = e + 1;
         }
 
@@ -442,9 +465,7 @@ std::string diag_to_mermaid(const DiagModel& model) {
         out += "  " + n.id + node_decl(n) + "\n";
     }
     for (const DiagEdge& e : model.edges) {
-        std::string label = clean(e.label);
-        const size_t p = label.find('|');
-        if (p != std::string::npos) label[p] = '/';
+        const std::string label = edge_label(e.label, true);
         out += "  " + e.from + (e.dashed ? " -.->" : " -->");
         if (!label.empty()) out += "|" + label + "|";
         out += " " + e.to + "\n";
@@ -486,7 +507,11 @@ DiagModel diag_from_text(const std::string& text, bool* ok) {
     // A left-to-right graph only comes from the header we emit or parse.
     for (const std::string& raw : lines) {
         const std::string t = trim(raw);
-        if (lower(t).rfind("graph lr", 0) == 0) m.lr = true;
+        const auto header = lower(t);
+        if (word_prefix(header, "graph") || word_prefix(header, "flowchart")) {
+            const size_t space = header.find_first_of(" \t");
+            if (space != std::string::npos && trim(header.substr(space)).rfind("lr", 0) == 0) m.lr = true;
+        }
     }
     return m;
 }
